@@ -4,7 +4,7 @@
 
 > [Read this manual in Spanish (README-ES.md)](./README-ES.md)
 
-> **Version:** 1.7.1  
+> **Version:** 1.8  
 > **File extension:** `.gbn`  
 > **Interpreter:** `Core/Gybin` \ `/usr/bin/Gybin`
 > **Invocation:** `Gybin (File path: My_script.gbn)`
@@ -22,8 +22,24 @@ chmod +x Mi_script.gbn
 ./Mi_script.gbn
 ```
 
-> Run setup-linux to configure the Gybin launcher in '/usr/bin'
-> Run setup-termux to configure the language in a Termux environment
+### Installing
+
+```bash
+bash setup               # interactive menu: install / uninstall   (Linux and Termux)
+bash setup install -y    # or straight to the point, without confirmations
+bash setup uninstall
+```
+
+One script for both environments; it detects which one it is in:
+
+| | Linux | Termux |
+|---|---|---|
+| Installs to | `/opt/GybinScript` (asks for `sudo` by itself) | `$PREFIX/opt/GybinScript` (no root) |
+| `Gybin` command | `/usr/bin/Gybin` ->  the official binary `Core/Gybin` (falls back to `Core/Source/Gybin.py` where the binary cannot run, e.g. ARM) | `$PREFIX/bin/Gybin` -> `Core/Source/Gybin.py` with Termux's Python |
+| `.gbn` files | Registered as a file type with its icon, and "open with GybinScript" | Only when a desktop is present (Termux:X11 …) |
+
+- Uninstalling only acts when GybinScript is installed in its destination folder: then it removes it, the launcher in `bin` (if it is GybinScript's own) and the desktop integration. A copy of the installer stays in the install folder: `bash /opt/GybinScript/setup uninstall`.
+- In Termux run `bash setup` from Termux's own storage, not from `/sdcard` (Android mounts it `noexec`).
 
 ---
 
@@ -83,6 +99,7 @@ Gybin my_script.gbn [options]
 | `--w` | Enables warning messages (static analysis) |
 | `--nc` | Suppresses all standard output (errors are still displayed) |
 | `--nch` | Disables caching for this run: `#onready` functions always execute and `$preload` always reads from disk — see [§7](#7-functions) and [§18](#18-memory-management) |
+| `--nstdu` | Does not import `stdutils.gbn` automatically — see [§20](#20-standard-library-stdutils). With `--c`/`--fc` it is **permanent**: the compiled program never imports it and does not embed it |
 
 ### Example
 
@@ -328,6 +345,8 @@ Starts with `!*` and ends with `!*`. It can span multiple lines:
 | `not` | Negation |
 | `is`| Data comparison |
 
+`and` and `or` **short-circuit**: operands are evaluated left to right and evaluation stops as soon as the result is known, so a guard such as `if $len($a) > 0 and $a[0] == 1` is safe on an empty array. The result is always a plain `true`/`false`.
+
 ### Compound Assignment
 
 ```gbn
@@ -388,6 +407,20 @@ end
 ```
 
 > ! The same width-matching rule applies to arguments: callers passing a variable declared with a different explicit width than the parameter must convert it explicitly first.
+
+### Several Sub-annotations in a Parameter
+
+Any annotation that takes a comma-separated list inside brackets can be used directly in a parameter, an event declaration or a return type — the commas inside `[...]` never separate parameters:
+
+```gbn
+func describe(items: array[int, str], limits: dict[int, float], target: ptr[var, const][int, float]) -> array[int, str]
+    return $items
+end
+
+event changed(values: array[int, str], who: ptr[func, var])
+```
+
+For a rest parameter (`!`) the text after `:` is normally the type of **each element** (`!rest[4]: int`); to allow several element types, write the whole array type instead: `!rest[4]: array[int, str]`.
 
 ### Cached Functions (`#onready func`)
 
@@ -456,6 +489,7 @@ var c: color = $set_modulate(1.0, $r=0.6, $g=0.3, $b=0.9)
 - Only parameters marked with `?` can be passed by name; using a name that does not match any parameter is an error.
 - A `?` parameter that is not supplied remains `NULL`.
 - Class constructors work the same way: if `init` declares `?hp: int`, then `$Player($hp=50)` supplies it.
+- Named parameters also work on method calls (`$player.heal($amount=5)`) and through `ptr.call(...)`.
 
 ### Named Rest Parameters (`?!`)
 
@@ -633,6 +667,33 @@ end
 var espada: Item = $Item("Sword", $ItemType.WEAPON)
 ```
 
+### Enums Declared Inside a Class
+
+An enum can also live inside the class that owns it. Methods use it by its bare name, an instance exposes it as a member (`$obj.State`, `$self.State`), and — since an enum is a constant — the class itself does too (`$Door.State`), without needing an instance:
+
+```gbn
+class Door
+    enum State = {CLOSED, OPEN, LOCKED}
+    var state: int = 0
+
+    func init() -> NULL
+        $self.state = $State.CLOSED
+    end
+
+    func lock() -> NULL
+        var target: State = $State.LOCKED     -- also valid as a type annotation
+        $self.state = $target
+    end
+end
+
+var d: Door = $Door()
+$d.lock()
+$print($d.state == $Door.State.LOCKED)   -- true
+$print($d.State.OPEN)                    -- 1
+```
+
+Child classes inherit the enums of their parent (`$Child.State`). Fields and methods, unlike enums, are only reachable through an instance. When the class comes from another file, its enums and events keep working through `@from ... @use $$Class`.
+
 ---
 
 ## 11. Arrays
@@ -714,6 +775,7 @@ $print($inventory["weapon"].name)
 |--------|-------------|
 | `.size()` | Returns the number of entries |
 | `.remove(key)` | Removes the entry with that key |
+| `.clear()` | Removes every entry, in place (other variables referencing the same dictionary see the change) |
 | `.duplicate()` | Returns a copy of the dictionary |
 
 ---
@@ -800,13 +862,59 @@ end
 
 ### `await`
 
-Pauses execution until a condition becomes true (polling every 10 ms):
+Waits until a condition becomes true, polling every 10 ms. The condition can be any expression, or an [event](#events-as-conditions) (true once it has been emitted). **Whoever runs the `await` is the one that waits**, and the rest of the program is not frozen:
+
+- in **async code** (an [`#async`](#async) function or block) only that thread waits;
+- anywhere else it holds back the *synchronous flow* — the main program — exactly as it always did, but while it waits, async threads keep running (so awaiting something an async function is about to set can never deadlock).
 
 ```gbn
-await $ready == true
+var ready: bool = false
+
+#async func wait_and_greet(name: str) -> NULL
+    $print("waiting...")
+    await $ready               -- only this thread waits
+    $print("hello " + $name)
+end
+
+func init() -> NULL
+    $wait_and_greet("Ana")     -- returns at once; the new thread gets its turn a moment later
+    $print("main goes on")    -- so this prints first, then "waiting..."
+    $_create_timer(0.1)
+    $ready = true              -- within a few milliseconds: "hello Ana"
+end
 ```
 
----
+### `#async`
+
+`#async` makes code run **at the same time** as the rest of the program, in threads of its own, without blocking anything. It comes in three forms:
+
+```gbn
+-- 1. a function: every call starts a thread and returns NULL at once
+#async func ticker(label: str) -> NULL
+    for i in range(0, 3)
+        $print($label, $i)
+        $_create_timer(0.1)
+    end
+end
+
+-- 2. a call or any single statement
+#async $ticker("b")
+#async $input("This will not stop the flow... ")
+#async $total = $heavy_computation()
+
+-- 3. a whole block: while, for, if, match or try
+#async while $running
+    $poll_something()
+end
+```
+
+- **At the same time.** Threads take turns every couple of milliseconds, always *between two statements*, so a loop in one thread no longer stops another, and a `while true` can run next to the main program. Anything that waits — `$_create_timer`, a network request, `$input`, a call into compiled C — gives its turn away while it waits, so waiting costs the others nothing. Only one thread runs GybinScript at a time: the interpreter's own data is never touched by two at once, but **variables you share are yours to protect**: two threads doing `$n += 1` can still lose an update.
+- **Results.** An async call evaluates to `NULL`, and the function's return value is discarded when it ends. Hand results back through a variable, an event or a parameter, and use [`await`](#await) to wait for them.
+- **Life of the program.** When the main flow ends the program stays alive until the async code has finished (a thread that never ends keeps it running, as any background thread would). `$exit()` ends everything at once, from any thread.
+- **Errors.** An error nothing catches inside an async function or block is printed, the other threads carry on, and the program ends with status 1.
+- **Methods and events.** `#async func` works inside classes; an `#async` handler connected to an event runs in its own thread each time the event is emitted, so `emit` does not wait for it.
+- **`#async` on anything else does nothing.** On a variable, constant, enum, event or class the tag is accepted and ignored: values can change at any moment anyway, so there is nothing to make asynchronous.
+- A native function of your own that waits on something external can opt in to giving its turn away by setting `my_function.gbn_blocking = True` (Python modules imported with `@use`/`@from`).
 
 ## 14. Error Handling
 
@@ -956,6 +1064,8 @@ $fp.call("Carlos")   -- Hello Carlos
 - Writing through a pointer (`.set()`/`.value = ...`) accepts any value type; a mismatch with the target’s declared type produces a warning (with `--w`) rather than a strict type error.
 - Referencing a function or class by its bare name (without `$$`) is a script error — `$$name` is the only way to obtain a reference without invoking it.
 
+A pointer to a method (`$$self.method`, `$$object.method`) counts as a function: it can be called with `.call(...)`, has `.is_callable == true`, satisfies `ptr[func]` and can be connected to an [event](#16-events).
+
 Pointers allow indirect access and can target complex paths (`$$object.field`, `$$array[0]`). They are useful for aliases, dynamic references, and passing references to functions (for example, when connecting handlers to an [event](#16-events)).
 
 ### Typed Pointers: `ptr[target][data]`
@@ -1096,6 +1206,65 @@ func init() -> NULL
 end
 ```
 
+`await $level_loaded` waits for that first emission: see [`await`](#await).
+
+### Modifiers on Enums and Events
+
+An enum or an event accepts the same tags as the other declarations, alone or combined, in any order:
+
+| Tag | On an enum or event |
+|-----|---------------------|
+| `#reserved` | Private. At script level it cannot be imported (`@use` hides it, `@from … @use $$Name` is refused). Inside a class it belongs to the class: its methods use it (`$Name`, `$self.Name`, and `$Class.Name` for an enum), and nobody else can, even in the same file; child classes can |
+| `#public` | The default: visible as usual |
+| `#onready` | Defined before the rest of the code runs, so it can be used above the line that declares it — at script level and inside a class (a class body is processed before `init`) |
+| `#mutable`, `#inmutable` | Accepted and ignored: an enum is already constant and an event has no value to protect |
+| `#async` | Accepted and ignored |
+
+```gbn
+#reserved enum Internal = {A, B}          -- only this file
+#onready event started(by: str)            -- usable before this line
+
+class Vault
+    #reserved enum Lock = {OPEN, SHUT}     -- only Vault's own methods (and its children)
+    #reserved event cracked(by: str)
+    enum Level = {LOW, HIGH}               -- public: $vault.Level, $Vault.Level
+end
+```
+
+### Events Declared Inside a Class
+
+A class body can declare events. Each **instance** has its own, with its own handlers, and it is a member of the instance: a method refers to it by its bare name or through `$self`, and the outside reaches it through the object.
+
+```gbn
+class Door
+    event opened(by: str)
+
+    func open(who: str) -> NULL
+        $opened.emit($who)                 -- bare name, or $self.opened.emit(...)
+    end
+
+    func watch() -> NULL
+        $self.opened.connect($$self.log)   -- a pointer to its own method works
+    end
+
+    func log(by: str) -> NULL
+        $print("opened by " + $by)
+    end
+end
+
+func on_opened(by: str) -> NULL
+    $print("someone: " + $by)
+end
+
+var a: Door = $Door()
+var b: Door = $Door()
+$a.opened.connect($$on_opened)
+$a.open("Ana")     -- someone: Ana
+$b.open("Bob")     -- nothing: b has its own opened event
+```
+
+An event cannot be read from the class itself (`$Door.opened` is an error): there is one per instance. Child classes inherit the events of their parent.
+
 ---
 
 ## 17. Modules and Imports
@@ -1165,7 +1334,36 @@ $print($os._format_time())
 |-----------|----------------|
 | `.gbn` | Executed and integrated into the current scope |
 | `.py` | Loaded as a Python module; its public attributes are exposed |
-| `.c`, `.cpp`, `.asm`, `.sh`, `.bash`, `.h` | Source code is exposed as a dictionary under `__source__` |
+| `.c`, `.cpp` | Callable: compiled on the first call — see [Calling C, C++ and shell code](#calling-c-c-and-shell-code) — and, as before, the text is in a dictionary under `__source__` |
+| `.sh`, `.bash` | Callable: each function of the script runs in a subprocess — same section |
+| `.asm`, `.h` | Source code is exposed as a dictionary under `__source__` |
+
+### Calling C, C++ and Shell Code
+
+```gbn
+@use mathlib.c                       -- binds the functions you use:  $add(2, 3)
+@from shapes.cpp @as shapes          -- a namespace:                  $shapes.area(6, 7)
+@from tools.sh @use $$greet          -- selected names:               $greet("Ana")
+```
+
+Importing compiles and runs nothing: C and C++ are compiled (with `gcc`/`g++`, `cc`, `clang`, or `$CC`/`$CXX`) the first time one of the file's functions is called, and cached, so a file imported only for its text (`$mathlib["__source__"]`) works with no compiler at all. Every form also gives the dictionary `__source__`, `__path__`, `__lang__`, `__functions__` (what can be called) and `__skipped__` (what was left out, and why).
+
+**C and C++.** The signature of every top-level function definition is read from the source:
+
+| C type | GybinScript |
+|--------|-------------|
+| `int`, `long`, `unsigned …`, `size_t`, `intN_t` … | `int` |
+| `float`, `double` | `float` |
+| `bool` / `_Bool` | `bool` |
+| `char *`, `const char *` | `str` (UTF-8); `NULL` ↔ `NULL` |
+| `T *` / `T[]` of a numeric type | `array` — the C function may write into it and the array is updated in place |
+| `void` return | `NULL` |
+
+A C function can be called as often as you like and keeps its own `static` state. `#define NAME 3`, `3.14` or `"text"` constants appear as values (`$mathlib["NAME"]`). In C++ every function gets an `extern "C"` twin so its mangled name is irrelevant. Left out (and listed in `__skipped__`): `static` functions, overloaded names, templates, members, anything inside a namespace, and structs, references, `void *`, pointers to pointers, function pointers or variadic parameters. Default arguments must be passed explicitly. A file named like one of its own functions (`add.c` with `add()`) is reached as `$add.add(…)` or with `@from add.c @use $$add`.
+
+**Shell.** Every `name() { … }` / `function name { … }` is a function; arguments are passed as strings and it returns what it printed (without the final newline). A non-zero exit status raises an error; what it writes to stderr is shown. The interpreter is the one in the script's `#!` line, otherwise `bash` for `.bash` and `sh` for `.sh`. The file is loaded (`source`d) on every call, so top-level commands run each time — keep a script that you call into to function definitions.
+
+A compiled C function, or a shell function, does not hold up other [`#async`](#async) threads while it runs. A compiled executable (`--c`) needs the C/C++ source and a compiler where it runs.
 
 ### Automatic Module Search
 
@@ -1308,7 +1506,7 @@ By default, it does not add a newline (so the next call continues overwriting th
 
 ## 20. Standard Library (`stdutils`)
 
-`stdutils.gbn` is loaded automatically at the start of every program. It provides:
+`stdutils.gbn` is loaded automatically at the start of every program (run with `--nstdu` to skip it: only the native built-ins are then available, and a script that uses `vec2`, `$is_array`, `$input`, etc. fails with *Variable not declared*). It provides:
 
 ### Version Constant
 
@@ -1411,6 +1609,14 @@ var max_value: int = $max(72, 100) -- The maximum possible value is 100
 var name: str[64] = $input("What is your name? ")
 ```
 
+With `$auto_intro=true` the first key pressed ends the entry — no Enter needed — and that single character is returned (Enter alone returns `""`). Without a terminal (a pipe, a file) it reads one character of the stream:
+
+```gbn
+var answer: str = $input("Continue? (y/n): ", $auto_intro=true)
+```
+
+`$input` waits for the keyboard without holding anything up in [`#async`](#async) code: `#async $input("…")` reads in the background while the program goes on.
+
 ### Input Pause
 
 ```gbn
@@ -1449,6 +1655,8 @@ Gybin juego.gbn --c --n MiJuego --ad assets/config.json --i icono.ico
 Every file brought in with `@use` or `@from ... @as` — at any depth (including transitive imports) and with any supported extension — is detected automatically and embedded in the executable. The compiled program is fully self-contained: it does not need the original `.gbn` files to run.
 
 `stdutils.gbn` is also embedded in the executable and is never copied alongside it as an external file. This is intentional: since it loads automatically on every run, an editable external copy would pose a code-injection risk for a compiled binary.
+
+Compile with `--nstdu` (`Gybin game.gbn --c --nstdu`) and the choice is fixed inside the executable: it never imports the standard library, is not shipped with it, and nothing passed on its command line can turn it back on. The pre-compilation check runs without `stdutils` too, so a script that needs it is rejected (`--fc` compiles it anyway).
 
 If PyInstaller is unavailable, a Bash wrapper (`.bat` on Windows) is generated to invoke the interpreter directly:
 

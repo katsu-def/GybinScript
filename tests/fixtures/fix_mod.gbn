@@ -1,0 +1,45 @@
+-- Fixture for Test_Engine_Fixes.gbn: classes and functions that depend on THIS file's own
+-- imports and globals, and that the test imports selectively (`@from ... @use $$Name`).
+@from fix_base.gbn @use $$BASE_VALUE, $$base_helper
+
+var shared_total: int = 0
+
+func bump_function() -> NULL
+	$shared_total += 1
+end
+
+func read_function() -> int
+	return $shared_total
+end
+
+class Widget
+	var n: int = 0
+
+	func init() -> NULL
+		$self.n = $BASE_VALUE
+	end
+
+	func doubled() -> int
+		return $base_helper($self.n)
+	end
+
+	func bump_method() -> NULL
+		$shared_total += 10
+	end
+
+	func read_method() -> int
+		return $shared_total
+	end
+end
+
+class Parent
+	var seeded: int = 0
+
+	func init() -> NULL
+		$self.seeded = $BASE_VALUE + 1
+	end
+
+	func describe() -> int
+		return $self.seeded + $BASE_VALUE
+	end
+end

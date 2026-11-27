@@ -1,0 +1,199 @@
+-- Calling C, C++ and shell code from GybinScript. C and C++ are compiled (gcc / g++, or $CC /
+-- $CXX) the first time one of their functions is called; the parts that need a compiler or a
+-- shell that is not installed are skipped. Run from the repository root:
+--     Gybin tests/Test_Foreign.gbn
+
+@use fixtures/foreign/calc.c
+@from fixtures/foreign/shapes.cpp @as shapes
+@from fixtures/foreign/shell_tools.sh @use $$sh_greet, $$sh_add, $$sh_fails
+@from fixtures/foreign/bash_tools.bash @use $$bash_upper, $$bash_count
+@from fixtures/foreign/calc.c @use $$c_hypot @as picked
+
+var passed: int = 0
+var failed: int = 0
+var skipped: int = 0
+
+func check(label: str, actual: any, expected: any) -> NULL
+	if $actual == $expected
+		$passed += 1
+	else
+		$failed += 1
+		$print("FAIL  " + $label)
+		$print("      expected: " + $str($expected))
+		$print("      actual:   " + $str($actual))
+	end
+end
+
+-- Runs `call`; a missing compiler / shell skips the check instead of failing it.
+func try_check(label: str, call: ptr, expected: any) -> NULL
+	try
+		$check($label, $call.call(), $expected)
+	except $$RuntimeError -> e
+		if $e.count("No C") > 0 or $e.count("was not found") > 0
+			$skipped += 1
+		else
+			$failed += 1
+			$print("FAIL  " + $label + " -> " + $e)
+		end
+	end
+end
+
+func raises(label: str, call: ptr, error_kind: str) -> NULL
+	try
+		$call.call()
+		$failed += 1
+		$print("FAIL  " + $label + " (nothing was raised)")
+	except -> e
+		if $e.count("No C") > 0 or $e.count("was not found") > 0
+			$skipped += 1
+		else
+			$check($label, $e.count($error_kind), 1)
+		end
+	end
+end
+
+-- C --------------------------------------------------------------------------------------------------
+
+func f_add() -> any
+	return $c_add(2, 3)
+end
+func f_hypot() -> any
+	return $c_hypot(3, 4)
+end
+func f_big() -> any
+	return $c_big(5)
+end
+func f_bools() -> any
+	return [$c_is_even(4), $c_is_even(7)]
+end
+func f_strlen() -> any
+	return $c_strlen("héllo")
+end
+func f_greeting() -> any
+	return $c_greeting()
+end
+func f_sum() -> any
+	return $c_sum([1, 2, 3, 4], 4)
+end
+func f_scale() -> any
+	var v: array = [1.5, 2.0, 4.0]
+	$c_scale($v, 3, 2.0)
+	return $v
+end
+func f_squares() -> any
+	var a: array = [0, 0, 0, 0, 0]
+	$c_squares($a, 5)
+	return $a
+end
+func f_state() -> any
+	var first: int = $c_tick()
+	return [$c_tick() - $first]
+end
+func f_static() -> any
+	return $c_uses_hidden(4)
+end
+func f_namespace() -> any
+	return $calc.c_add(10, 20)
+end
+func f_selective() -> any
+	return $picked.c_hypot(6, 8)
+end
+func f_too_few() -> any
+	return $c_add(1)
+end
+func f_wrong_type() -> any
+	return $c_sum("not an array", 1)
+end
+
+func test_c() -> NULL
+	$try_check("int arguments", $$f_add, 5)
+	$try_check("double arguments and result", $$f_hypot, 5.0)
+	$try_check("unsigned long long", $$f_big, 5000000035)
+	$try_check("bool arguments and results", $$f_bools, [true, false])
+	$try_check("a string argument (counted as utf-8 bytes)", $$f_strlen, 6)
+	$try_check("a string result", $$f_greeting, "string from C")
+	$try_check("an int array in", $$f_sum, 10)
+	$try_check("a double array modified in place", $$f_scale, [3.0, 4.0, 8.0])
+	$try_check("int a[] filled by C", $$f_squares, [0, 1, 4, 9, 16])
+	$try_check("C keeps its own state between calls", $$f_state, [1])
+	$try_check("a C function using a static helper", $$f_static, 9)
+	$try_check("through the file's namespace", $$f_namespace, 30)
+	$try_check("a selective import with an alias", $$f_selective, 10.0)
+
+	$check("#define numbers and strings", [$calc["C_VERSION"], $calc["C_PI_ISH"], $calc["C_GREETING"]], [3, 3.14159, "hello from C"])
+	$check("the text of the file is still there", $calc["__source__"].count("c_add") > 0, true)
+	$check("the language is recorded", $calc["__lang__"], "c")
+	$check("static functions are listed as skipped", $calc["__skipped__"].size() > 0 and "hidden" in $calc["__skipped__"], true)
+	$check("a function inside a comment is not exported", "c_fake" in $calc["__functions__"], false)
+	$raises("too few arguments", $$f_too_few, "takes 2 argument")
+	$raises("an argument of the wrong kind", $$f_wrong_type, "must be an array")
+end
+
+-- C++ -------------------------------------------------------------------------------------------------
+
+func g_area() -> any
+	return $shapes.cpp_area(6, 7)
+end
+func g_mean() -> any
+	return $shapes.cpp_mean([1.0, 2.0, 6.0], 3)
+end
+func g_extern_c() -> any
+	return $shapes.cpp_already_c(1)
+end
+func g_default() -> any
+	return $shapes.cpp_with_default(1, 2)
+end
+func g_flag() -> any
+	return $shapes.cpp_flag(true)
+end
+
+func test_cpp() -> NULL
+	$try_check("C++ int function", $$g_area, 42)
+	$try_check("C++ double array", $$g_mean, 3.0)
+	$try_check("an extern \"C\" function", $$g_extern_c, 101)
+	$try_check("a default argument is passed explicitly", $$g_default, 3)
+	$try_check("C++ bool", $$g_flag, false)
+	var skipped_names: dict = $shapes["__skipped__"]
+	$check("overloads, templates and unsupported types are skipped",
+		["cpp_twice" in $skipped_names, "cpp_ident" in $skipped_names, "cpp_label" in $skipped_names], [true, true, true])
+	$check("functions in a namespace are not exported", "in_namespace" in $shapes["__functions__"], false)
+	$check("the callable ones are listed", "cpp_area" in $shapes["__functions__"], true)
+end
+
+-- shell -------------------------------------------------------------------------------------------------
+
+func h_greet() -> any
+	return $sh_greet("Ana")
+end
+func h_add() -> any
+	return $int($sh_add(40, 2)) + 1
+end
+func h_upper() -> any
+	return $bash_upper("quiet")
+end
+func h_count() -> any
+	return $bash_count()
+end
+func h_fails() -> any
+	return $sh_fails()
+end
+
+func test_shell() -> NULL
+	$try_check("sh function with an argument", $$h_greet, "hi Ana")
+	$try_check("sh arithmetic", $$h_add, 43)
+	$try_check("bash function (shebang + function keyword)", $$h_upper, "QUIET")
+	$try_check("bash keeps its own variables", $$h_count, "3")
+	$raises("a non-zero exit status raises", $$h_fails, "exited with status 3")
+end
+
+func init() -> NULL
+	$test_c()
+	$test_cpp()
+	$test_shell()
+	$print(f"Foreign code tests: {$passed} passed, {$failed} failed, {$skipped} skipped")
+	if $failed > 0
+		$exit()
+	end
+end
+
+run

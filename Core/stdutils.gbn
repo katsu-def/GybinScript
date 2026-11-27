@@ -244,10 +244,18 @@ func has_key(mapping: dict, key: any) -> bool
 end
 
 
-func input(prompt: str[1024]) -> str
+func input(prompt: str[1024], ?auto_intro: bool) -> str
 	if $prompt is NULL
-    	return $_input("")
+    	$prompt = ""
   	end
+
+	-- $auto_intro=true: no need to press Enter — the first key typed ends the entry, and that
+	-- single character is what is returned (pressing Enter alone returns "").
+	if $auto_intro is not NULL
+		if $auto_intro
+			return $_input_key($prompt)
+		end
+	end
 
   	return $_input($prompt)
 end
@@ -387,6 +395,10 @@ end
 
 
 func is_array(value: any) -> bool
+	-- An empty array has no element 0 to probe, so it is recognised by comparing against [].
+	if $value == []
+		return true
+	end
 	try
 		$value[0]
 		return true
@@ -400,7 +412,7 @@ end
 func is_dict(value: any) -> bool
 	try
 		if $value == {}
-			return false
+			return true
 		end
 		$has_key(value, "nan")
 		return true

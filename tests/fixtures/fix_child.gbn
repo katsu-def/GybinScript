@@ -1,0 +1,9 @@
+-- Fixture for Test_Engine_Fixes.gbn: a child class whose PARENT lives in another module that
+-- the importer of this file never imported itself.
+@from fix_mod.gbn @use $$Parent
+
+class Kid extends Parent
+	func kid_only() -> int
+		return 5
+	end
+end

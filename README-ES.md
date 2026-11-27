@@ -2,7 +2,7 @@
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/katsu-def/GybinScript)
 
-> **Versión:** 1.7.1  
+> **Versión:** 1.8  
 > **Extensión de archivos:** `.gbn`  
 > **Intérprete:** `Core/Gybin` \ `/usr/bin/Gybin`
 > **Ejecución:** `Gybin (Dirección de archivo: Mi_script.gbn)`
@@ -20,8 +20,24 @@ chmod +x Mi_script.gbn
 ./Mi_script.gbn
 ```
 
-> Ejecute setup-linux para configurar el lanzador de Gybin en '/usr/bin'
-> Ejecute setup-termux para configurar el lenguaje en un entorno  termux
+### Instalación
+
+```bash
+bash setup               # menú interactivo: instalar / desinstalar   (Linux y Termux)
+bash setup install -y    # o directo, sin confirmaciones
+bash setup uninstall
+```
+
+Un solo script para los dos entornos; detecta en cuál está:
+
+| | Linux | Termux |
+|---|---|---|
+| Se instala en | `/opt/GybinScript` (pide `sudo` solo) | `$PREFIX/opt/GybinScript` (sin root) |
+| Comando `Gybin` | `/usr/bin/Gybin` -> el binario oficial `Core/Gybin` (usa `Core/Source/Gybin.py` si el binario no puede ejecutarse, p. ej. en ARM) | `$PREFIX/bin/Gybin` -> `Core/Source/Gybin.py` con el Python de Termux |
+| Archivos `.gbn` | Se registran como tipo de archivo con su ícono, y "abrir con GybinScript" | Solo si hay un escritorio (Termux:X11 …) |
+
+- Desinstalar solo actúa cuando GybinScript está instalado en su carpeta de destino: entonces la elimina, junto con el lanzador de `bin` y la integración con el escritorio. En la carpeta instalada queda una copia del instalador: `bash /opt/GybinScript/setup uninstall`.
+- En Termux ejecuta `bash setup` desde el almacenamiento propio de Termux, no desde `/sdcard` (Android lo monta `noexec`).
 
 ---
 
@@ -81,6 +97,7 @@ Gybin mi_script.gbn [opciones]
 | `--w` | Activa los mensajes de advertencia (análisis estático) |
 | `--nc` | Suprime toda salida estándar (los errores siguen mostrándose) |
 | `--nch` | Desactiva el caché en esta ejecución: las funciones `#onready` siempre se ejecutan y `$preload` siempre lee del disco — ver [§7](#funciones-en-caché-onready-func) y [§18](#caché-y---nch) |
+| `--nstdu` | No importa `stdutils.gbn` automáticamente — ver [§20](#20-biblioteca-estándar-stdutils). Con `--c`/`--fc` es **permanente**: el programa compilado nunca la importa y no la incluye |
 
 ### Ejemplo
 
@@ -326,6 +343,8 @@ Se delimita con `!*` al inicio y `!*` al cierre. Puede abarcar múltiples línea
 | `not` | Negación |
 | `is`| Comparación de datos |
 
+`and` y `or` **hacen cortocircuito**: los operandos se evalúan de izquierda a derecha y la evaluación se detiene en cuanto se conoce el resultado, así que una guarda como `if $len($a) > 0 and $a[0] == 1` es segura con un array vacío. El resultado siempre es un `true`/`false` simple.
+
 ### Asignación compuesta
 
 ```gbn
@@ -386,6 +405,20 @@ end
 ```
 
 > ! La misma regla de coincidencia de anchos aplica a los argumentos: quien llame pasando una variable declarada con un ancho explícito distinto al del parámetro necesita convertirla explícitamente primero.
+
+### Varias subnotaciones en un parámetro
+
+Cualquier anotación que admita una lista separada por comas entre corchetes se puede usar directamente en un parámetro, en la declaración de un evento o en un tipo de retorno — las comas dentro de `[...]` nunca separan parámetros:
+
+```gbn
+func describir(items: array[int, str], limites: dict[int, float], destino: ptr[var, const][int, float]) -> array[int, str]
+    return $items
+end
+
+event cambio(valores: array[int, str], quien: ptr[func, var])
+```
+
+En un parámetro resto (`!`) el texto tras `:` es normalmente el tipo de **cada elemento** (`!resto[4]: int`); para admitir varios tipos de elemento se escribe el tipo completo del array: `!resto[4]: array[int, str]`.
 
 ### Funciones en caché (`#onready func`)
 
@@ -454,6 +487,7 @@ var c: color = $set_modulate(1.0, $r=0.6, $g=0.3, $b=0.9)
 - Solo los parámetros marcados con `?` se pueden dar por nombre; usar un nombre que no coincide con ninguno es un error.
 - Un parámetro `?` que no se entrega queda en `NULL`.
 - Los constructores de clase funcionan igual: si `init` declara `?hp: int`, entonces `$Player($hp=50)` lo rellena.
+- Los parámetros con nombre también funcionan en llamadas a métodos (`$jugador.curar($cantidad=5)`) y a través de `ptr.call(...)`.
 
 ### Parámetros resto con nombre (`?!`)
 
@@ -631,6 +665,34 @@ end
 var espada: Item = $Item("Sword", $ItemType.WEAPON)
 ```
 
+
+### Enums declarados dentro de una clase
+
+Un enum también puede vivir dentro de la clase a la que pertenece. Los métodos lo usan por su nombre directo, una instancia lo expone como miembro (`$obj.Estado`, `$self.Estado`) y — como un enum es una constante — la propia clase también (`$Puerta.Estado`), sin necesidad de una instancia:
+
+```gbn
+class Puerta
+    enum Estado = {CERRADA, ABIERTA, BLOQUEADA}
+    var estado: int = 0
+
+    func init() -> NULL
+        $self.estado = $Estado.CERRADA
+    end
+
+    func bloquear() -> NULL
+        var destino: Estado = $Estado.BLOQUEADA   -- también válido como anotación de tipo
+        $self.estado = $destino
+    end
+end
+
+var p: Puerta = $Puerta()
+$p.bloquear()
+$print($p.estado == $Puerta.Estado.BLOQUEADA)   -- true
+$print($p.Estado.ABIERTA)                       -- 1
+```
+
+Las clases hijas heredan los enums de su padre (`$Hija.Estado`). Los campos y métodos, a diferencia de los enums, solo se alcanzan mediante una instancia. Si la clase viene de otro archivo, sus enums y eventos siguen funcionando con `@from ... @use $$Clase`.
+
 ---
 
 ## 11. Arrays
@@ -712,6 +774,7 @@ $print($inventory["weapon"].name)
 |--------|-------------|
 | `.size()` | Retorna el número de entradas |
 | `.remove(clave)` | Elimina la entrada con esa clave |
+| `.clear()` | Elimina todas las entradas, en el mismo lugar (otras variables que referencian el mismo diccionario ven el cambio) |
 | `.duplicate()` | Retorna una copia del diccionario |
 
 ---
@@ -798,13 +861,59 @@ end
 
 ### `await`
 
-Pausa la ejecución hasta que una condición sea verdadera (polling cada 10ms):
+Espera hasta que una condición sea verdadera, con polling cada 10 ms. La condición puede ser cualquier expresión, o un [evento](#eventos-como-condiciones) (verdadero una vez emitido). **Quien ejecuta el `await` es quien espera**, y el resto del programa no se congela:
+
+- en **código asíncrono** (una función o bloque [`#async`](#async)) solo espera ese hilo;
+- en cualquier otro sitio detiene el *flujo síncrono* — el programa principal — exactamente como siempre, pero mientras espera los hilos asíncronos siguen corriendo (así esperar algo que una función asíncrona está a punto de asignar nunca produce un bloqueo mutuo).
 
 ```gbn
-await $ready == true
+var listo: bool = false
+
+#async func esperar_y_saludar(nombre: str) -> NULL
+    $print("esperando...")
+    await $listo               -- solo espera este hilo
+    $print("hola " + $nombre)
+end
+
+func init() -> NULL
+    $esperar_y_saludar("Ana")  -- vuelve al instante; el hilo nuevo recibe su turno un momento después
+    $print("main sigue")      -- así que esto se imprime primero, luego "esperando..."
+    $_create_timer(0.1)
+    $listo = true              -- en pocos milisegundos: "hola Ana"
+end
 ```
 
----
+### `#async`
+
+`#async` hace que el código se ejecute **a la vez** que el resto del programa, en hilos propios, sin bloquear nada. Tiene tres formas:
+
+```gbn
+-- 1. una función: cada llamada inicia un hilo y devuelve NULL al instante
+#async func contador(etiqueta: str) -> NULL
+    for i in range(0, 3)
+        $print($etiqueta, $i)
+        $_create_timer(0.1)
+    end
+end
+
+-- 2. una llamada o cualquier sentencia suelta
+#async $contador("b")
+#async $input("Esto no detendrá el flujo... ")
+#async $total = $calculo_pesado()
+
+-- 3. un bloque entero: while, for, if, match o try
+#async while $activo
+    $consultar_algo()
+end
+```
+
+- **A la vez.** Los hilos se turnan cada un par de milisegundos, siempre *entre dos sentencias*, de modo que un bucle en un hilo ya no detiene a otro y un `while true` puede correr junto al programa principal. Todo lo que espera — `$_create_timer`, una petición de red, `$input`, una llamada a C compilado — cede su turno mientras espera, así que esperar no le cuesta nada a los demás. Solo un hilo ejecuta GybinScript a la vez: los datos internos del intérprete nunca los tocan dos a la vez, pero **las variables que compartas son cosa tuya**: dos hilos haciendo `$n += 1` aún pueden perder una actualización.
+- **Resultados.** Una llamada asíncrona evalúa a `NULL`, y el valor de retorno de la función se descarta al terminar. Devuelve resultados mediante una variable, un evento o un parámetro, y usa [`await`](#await) para esperarlos.
+- **Vida del programa.** Cuando termina el flujo principal el programa sigue vivo hasta que acabe el código asíncrono (un hilo que nunca termina lo mantiene corriendo, como cualquier hilo de fondo). `$exit()` lo termina todo de golpe, desde cualquier hilo.
+- **Errores.** Un error que nada captura dentro de una función o bloque asíncrono se imprime, los demás hilos continúan y el programa termina con estado 1.
+- **Métodos y eventos.** `#async func` funciona dentro de clases; un handler `#async` conectado a un evento corre en su propio hilo cada vez que se emite, así que `emit` no lo espera.
+- **`#async` sobre cualquier otra cosa no hace nada.** En una variable, constante, enum, evento o clase la etiqueta se acepta y se ignora: los valores pueden cambiar en cualquier momento de todos modos, no hay nada que volver asíncrono.
+- Una función nativa propia que espere algo externo puede ceder su turno poniendo `mi_funcion.gbn_blocking = True` (módulos Python importados con `@use`/`@from`).
 
 ## 14. Manejo de errores
 
@@ -954,6 +1063,8 @@ $fp.call("Carlos")   -- Hola Carlos
 - Escribir a través de un puntero (`.set()`/`.value = ...`) acepta cualquier tipo de valor; una discrepancia contra el tipo declarado del objetivo produce una advertencia (con `--w`) en lugar de un error de tipo estricto.
 - Referenciar una función o clase por su nombre a secas (sin `$$`) es un error de script — `$$nombre` es la única forma de obtener una referencia a una sin invocarla.
 
+Un puntero a un método (`$$self.metodo`, `$$objeto.metodo`) cuenta como función: se puede invocar con `.call(...)`, tiene `.is_callable == true`, cumple `ptr[func]` y se puede conectar a un [evento](#16-eventos).
+
 Los punteros permiten acceso indirecto y pueden apuntar a rutas complejas (`$$objeto.campo`, `$$array[0]`). Son útiles para alias, referencias dinámicas, y para pasar referencias a funciones (por ejemplo, al conectar handlers a un [evento](#16-eventos)).
 
 ### Punteros tipados: `ptr[destino][datos]`
@@ -1074,6 +1185,63 @@ $player_is_dead.reconnect($$on_player_dead)   -- ahora está conectado exactamen
 $print($player_is_dead.last_connection.name)  -- on_player_dead
 ```
 
+### Modificadores en enums y eventos
+
+Un enum o un evento acepta las mismas etiquetas que las demás declaraciones, solas o combinadas, en cualquier orden:
+
+| Etiqueta | En un enum o evento |
+|----------|---------------------|
+| `#reserved` | Privado. A nivel de script no se puede importar (`@use` lo oculta, `@from … @use $$Nombre` se rechaza). Dentro de una clase es de la clase: sus métodos lo usan (`$Nombre`, `$self.Nombre`, y `$Clase.Nombre` para un enum) y nadie más, ni siquiera en el mismo archivo; las clases hijas sí |
+| `#public` | El valor por defecto: visible como siempre |
+| `#onready` | Se define antes de que corra el resto del código, así que se puede usar encima de la línea que lo declara — a nivel de script y dentro de una clase (el cuerpo de la clase se procesa antes de `init`) |
+| `#mutable`, `#inmutable` | Se aceptan y se ignoran: un enum ya es constante y un evento no tiene valor que proteger |
+| `#async` | Se acepta y se ignora |
+
+```gbn
+#reserved enum Interno = {A, B}           -- solo este archivo
+#onready event iniciado(por: str)          -- usable antes de esta línea
+
+class Boveda
+    #reserved enum Cerrojo = {ABIERTO, CERRADO}   -- solo los métodos de Boveda (y sus hijas)
+    #reserved event forzada(por: str)
+    enum Nivel = {BAJO, ALTO}                      -- público: $boveda.Nivel, $Boveda.Nivel
+end
+```
+
+### Eventos declarados dentro de una clase
+
+El cuerpo de una clase puede declarar eventos. Cada **instancia** tiene los suyos, con sus propios handlers, y es un miembro de la instancia: un método lo nombra directamente o mediante `$self`, y desde fuera se alcanza a través del objeto.
+
+```gbn
+class Puerta
+    event abierta(por: str)
+
+    func abrir(quien: str) -> NULL
+        $abierta.emit($quien)                -- nombre directo, o $self.abierta.emit(...)
+    end
+
+    func vigilar() -> NULL
+        $self.abierta.connect($$self.anotar) -- un puntero a su propio método funciona
+    end
+
+    func anotar(por: str) -> NULL
+        $print("abierta por " + $por)
+    end
+end
+
+func al_abrir(por: str) -> NULL
+    $print("alguien: " + $por)
+end
+
+var a: Puerta = $Puerta()
+var b: Puerta = $Puerta()
+$a.abierta.connect($$al_abrir)
+$a.abrir("Ana")     -- alguien: Ana
+$b.abrir("Beto")    -- nada: b tiene su propio evento abierta
+```
+
+Un evento no se puede leer desde la clase misma (`$Puerta.abierta` es un error): hay uno por instancia. Las clases hijas heredan los eventos de su padre.
+
 ### Eventos como condiciones
 
 Un evento se puede usar directamente como condición: es `false` hasta la primera vez que se emite y `true` a partir de entonces.
@@ -1163,7 +1331,36 @@ Los símbolos `#reserved` siguen sin poder importarse así, ni selectivamente ni
 |-----------|----------------|
 | `.gbn` | Se ejecuta e integra al ámbito actual |
 | `.py` | Se carga como módulo Python; sus atributos públicos se exponen |
-| `.c`, `.cpp`, `.asm`, `.sh`, `.bash`, `.h` | El código fuente se expone como diccionario bajo `__source__` |
+| `.c`, `.cpp` | Invocable: se compila en la primera llamada — ver [Llamar a código C, C++ y shell](#llamar-a-código-c-c-y-shell) — y, como antes, el texto queda en un diccionario bajo `__source__` |
+| `.sh`, `.bash` | Invocable: cada función del script se ejecuta en un subproceso — misma sección |
+| `.asm`, `.h` | El código fuente se expone como diccionario bajo `__source__` |
+
+### Llamar a código C, C++ y shell
+
+```gbn
+@use mathlib.c                       -- enlaza las funciones que uses:  $add(2, 3)
+@from shapes.cpp @as shapes          -- un espacio de nombres:          $shapes.area(6, 7)
+@from tools.sh @use $$saludar        -- nombres elegidos:               $saludar("Ana")
+```
+
+Importar no compila ni ejecuta nada: C y C++ se compilan (con `gcc`/`g++`, `cc`, `clang`, o `$CC`/`$CXX`) la primera vez que se llama a una función del archivo, y se guardan en caché, así que un archivo importado solo por su texto (`$mathlib["__source__"]`) funciona sin compilador. Todas las formas dan además el diccionario `__source__`, `__path__`, `__lang__`, `__functions__` (lo que se puede llamar) y `__skipped__` (lo que se dejó fuera, y por qué).
+
+**C y C++.** La firma de cada definición de función de nivel superior se lee del código:
+
+| Tipo C | GybinScript |
+|--------|-------------|
+| `int`, `long`, `unsigned …`, `size_t`, `intN_t` … | `int` |
+| `float`, `double` | `float` |
+| `bool` / `_Bool` | `bool` |
+| `char *`, `const char *` | `str` (UTF-8); `NULL` ↔ `NULL` |
+| `T *` / `T[]` de un tipo numérico | `array` — la función C puede escribir en él y el array se actualiza en el sitio |
+| retorno `void` | `NULL` |
+
+Una función C se puede llamar las veces que quieras y conserva su estado `static`. Las constantes `#define NOMBRE 3`, `3.14` o `"texto"` aparecen como valores (`$mathlib["NOMBRE"]`). En C++ cada función recibe un gemelo `extern "C"`, así que el nombre decorado es irrelevante. Se dejan fuera (y se listan en `__skipped__`): funciones `static`, nombres sobrecargados, plantillas, miembros, todo lo que esté dentro de un namespace, y structs, referencias, `void *`, punteros a punteros, punteros a función o parámetros variádicos. Los argumentos por defecto hay que pasarlos explícitamente. Un archivo con el mismo nombre que una de sus funciones (`add.c` con `add()`) se alcanza como `$add.add(…)` o con `@from add.c @use $$add`.
+
+**Shell.** Cada `nombre() { … }` / `function nombre { … }` es una función; los argumentos se pasan como cadenas y devuelve lo que imprimió (sin el salto de línea final). Un estado de salida distinto de cero lanza un error; lo que escriba por stderr se muestra. El intérprete es el de la línea `#!` del script y, si no hay, `bash` para `.bash` y `sh` para `.sh`. El archivo se carga (`source`) en cada llamada, así que los comandos de nivel superior se ejecutan cada vez: conviene que un script al que se llama contenga solo definiciones de funciones.
+
+Una función C compilada, o una función de shell, no detiene a otros hilos [`#async`](#async) mientras corre. Un ejecutable compilado (`--c`) necesita el código fuente C/C++ y un compilador donde se ejecute.
 
 ### Búsqueda automática de módulos
 
@@ -1306,7 +1503,7 @@ Por defecto no agrega salto de línea (así la siguiente llamada sigue sobreescr
 
 ## 20. Biblioteca estándar (stdutils)
 
-`stdutils.gbn` se carga automáticamente al inicio de cada programa. Proporciona:
+`stdutils.gbn` se carga automáticamente al inicio de cada programa (con `--nstdu` se omite: solo quedan disponibles las funciones nativas, y un script que use `vec2`, `$is_array`, `$input`, etc. falla con *Variable not declared*). Proporciona:
 
 ### Constante de versión
 
@@ -1409,6 +1606,14 @@ var valor_max: int = $max(72, 100) -- El valor máximo posible es 100
 var nombre: str[64] = $input("¿Cómo te llamas? ")
 ```
 
+Con `$auto_intro=true` la primera tecla pulsada termina la entrada — sin Enter — y se devuelve ese único carácter (Enter solo devuelve `""`). Sin terminal (una tubería, un archivo) lee un carácter del flujo:
+
+```gbn
+var respuesta: str = $input("¿Continuar? (s/n): ", $auto_intro=true)
+```
+
+`$input` espera al teclado sin detener nada en código [`#async`](#async): `#async $input("…")` lee en segundo plano mientras el programa sigue.
+
 ### Pausa por entrada
 
 ```gbn
@@ -1447,6 +1652,8 @@ Gybin juego.gbn --c --n MiJuego --ad assets/config.json --i icono.ico
 Todo archivo traído con `@use` o `@from ... @as` - a cualquier profundidad (incluyendo imports transitivos), y de cualquier extensión soportada - se detecta automáticamente y se embebe en el ejecutable. El programa compilado queda completamente autocontenido: no necesita los archivos `.gbn` originales para correr.
 
 `stdutils.gbn` también se embebe dentro del ejecutable y nunca se copia junto a él como archivo externo - esto es intencional: como se carga automáticamente en cada ejecución, una copia externa editable sería un riesgo de inyección de código para un binario compilado.
+
+Si compilas con `--nstdu` (`Gybin juego.gbn --c --nstdu`), la decisión queda fijada dentro del ejecutable: nunca importa la biblioteca estándar, no se incluye con él, y nada de lo que se pase por su línea de comandos puede volver a activarla. La comprobación previa a la compilación también se ejecuta sin `stdutils`, de modo que un script que la necesite se rechaza (`--fc` lo compila de todos modos).
 
 Si PyInstaller no está disponible, se genera un wrapper bash (`.bat` en Windows) que invoca al intérprete directamente:
 

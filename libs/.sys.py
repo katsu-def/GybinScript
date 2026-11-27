@@ -183,3 +183,6 @@ def key_play(reg):
 """
 
 
+# Natives that wait for something outside the program say so, so that an `#async` thread calling
+# them does not hold the interpreter up for everybody else while it waits.
+sleep.gbn_blocking = True

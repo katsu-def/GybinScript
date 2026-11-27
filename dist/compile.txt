@@ -1,1 +1,2 @@
+source .../bin/activate
 pyinstaller --onefile --add-data stdutils.gbn:. --name Gybin Gybin.py

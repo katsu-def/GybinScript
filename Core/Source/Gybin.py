@@ -21,7 +21,26 @@ from pathlib import Path
 from typing import Any
 
 if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    _here = Path(__file__).resolve().parent
+    
+    if getattr(sys, "frozen", False):
+        pass
+    elif _here.name == "Core":
+        # Development tree: Core/Gybin.py beside Core/engine.py. The repository root holds the
+        # `Core` package, so it is the folder to put on sys.path.
+        sys.path.insert(0, str(_here.parent))
+    else:
+        # Published tree: Core/Source/Gybin.py beside Core/Source/engine.py (the folder that has
+        # no package of its own named `Core`). Present THIS folder as the `Core` package, which is
+        # what every `from Core import ...` in the interpreter expects — so running the file
+        # directly works, e.g. `python Core/Source/Gybin.py script.gbn` where there is no
+        # compiled binary (Termux).
+        import importlib.util
+
+        _spec = importlib.util.spec_from_file_location("Core", _here / "__init__.py", submodule_search_locations=[str(_here)])
+        _core_package = importlib.util.module_from_spec(_spec)
+        sys.modules["Core"] = _core_package
+        _spec.loader.exec_module(_core_package)
 
 from Core import engine
 from Core.engine import *  # Re-export the interpreter API for older imports.
@@ -57,6 +76,8 @@ def build_argument_parser() -> argparse.ArgumentParser:
                         help="No console: suppress all stdout output (stderr/errors still shown)")
     parser.add_argument("--nch", action="store_true",
                         help="No cache: disable #onready func memoization and preload() caching for this run")
+    parser.add_argument("--nstdu", action="store_true",
+                        help="No stdutils: do not import stdutils.gbn automatically. With --c/--fc this is permanent: the compiled executable never imports it (and does not bundle it)")
     return parser
 
 
@@ -66,6 +87,7 @@ def apply_runtime_flags(args: argparse.Namespace) -> None:
     engine.TRACE = args.tr
     engine.WARNINGS = args.w
     engine.NO_CACHE = args.nch
+    engine.NO_STDUTILS = args.nstdu
 
 
 def redirect_stdout_for_no_console(no_console: bool) -> Any:
@@ -152,6 +174,8 @@ def _run_silently_to_check_for_errors(path: Path) -> bool:
         sys.stderr = devnull
         lines = engine.read_lines(str(path))
         engine.process_source_lines(lines, engine.memory, path.parent, trace=False, source_path=path)
+        # (async threads are NOT waited for here: this run only decides whether the script has
+        # errors, and a never-ending async loop must not hang the compilation)
     except Exception:
         had_error = True
     finally:
@@ -186,6 +210,7 @@ def run_compile_only(path: Path, args: argparse.Namespace) -> None:
         name=args.n,
         add_data=args.ad,
         icon=args.i,
+        no_stdutils=args.nstdu,
     )
     print(f"Executable generated: {exe_path}")
 
@@ -197,12 +222,16 @@ def maybe_print_execution_time(args: argparse.Namespace, start_time: float | Non
 
 
 def finish_program(path: Path, args: argparse.Namespace, had_error: bool, start_time: float | None, original_stdout: Any) -> None:
+    # The main flow is over; the program lives on while `#async` code is still running.
+    engine.wait_for_async_threads()
     emit_memory_summary()
     engine.emit_post_execution_warnings(engine.memory, source_path=path)
     engine._gc_release_unused(engine.memory)
     maybe_print_execution_time(args, start_time)
     engine.memory._slots.clear()
     restore_stdout_for_no_console(args.nc, original_stdout)
+    if engine.async_failed():
+        sys.exit(1)  # an async function or block ended with an error (already reported)
 
 
 def main() -> None:
@@ -211,7 +240,8 @@ def main() -> None:
     apply_runtime_flags(args)
 
     path = validate_program_path(args.file)
-    load_standard_library()
+    if not args.nstdu:
+        load_standard_library()
 
     if args.c or args.fc:
         run_compile_only(path, args)

@@ -79,3 +79,8 @@ def http_post_json(url: str, data: dict, headers: dict, timeout: float) -> dict:
 def url_encode(text: str) -> str:
     import urllib.parse
     return urllib.parse.quote(text, safe="")
+
+
+# Network calls wait on the other side: see the same note in .sys.py.
+for _blocking_function in (http_request, http_get, http_post, http_put, http_delete, http_post_json):
+    _blocking_function.gbn_blocking = True

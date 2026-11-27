@@ -1,0 +1,512 @@
+#!/usr/bin/env bash
+
+# ============================================================================
+# setup —  GybinScript (Linux and Termux/Android)
+#
+#   bash setup                 interactive menu
+#   bash setup install         not menu install
+#   bash setup uninstall       not menu uninstall
+#   bash setup -y ...          no confirm
+#
+#   LINUX (Desktop)
+#     - Install for all sistem, need admin perms
+#     - Dest: /opt/GybinScript — Launch: /usr/bin/Gybin
+#     - The launcher execute to official bin (Core/Gybin). This is just for
+#       x86-64: in diferents architectures, for example, ARM, the launcher use Core/Source/Gybin.py.
+#     - Integrate .gbn files with desktop.
+#
+#   TERMUX (Android)
+#     - No root and sudo: All living in the Termux sandbox ($PREFIX, $HOME).
+#     - Dest: $PREFIX/opt/GybinScript — Launch: $PREFIX/bin/Gybin
+#     - Not exists a Android official compilation, use for default
+#       Core/Source/Gybin.py and use Python of Termux..
+#
+# Uninstall just execute if GybinScript is in destiny directory; in this case the launch
+# in bin directory is uninstall and desktop integration too.
+#
+# ============================================================================
+
+if [ -z "${BASH_VERSION:-}" ]; then
+    echo "The installer need's bash. Execute this: bash setup" >&2
+    exit 1
+fi
+
+set -u
+
+SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+SOURCE_DIR="$(dirname "$SCRIPT_PATH")"
+
+MIME_TYPE="application/x-gybin-script"
+MIME_ICON_NAME="application-x-gybin-script"
+DESKTOP_FILE_NAME="gybinscript.desktop"
+LAUNCHER_MARKER="GybinScript launcher"
+ROOT="${GYBIN_SETUP_ROOT:-}"
+
+ACTION=""
+ASSUME_YES=0
+ENVIRONMENT=""
+MIME_ICON_FILE=""
+
+# --- messages ---------------------------------------------------------------
+
+if [ -t 1 ]; then
+    C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'; C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'; C_RED=$'\033[31m'; C_CYAN=$'\033[36m'; C_RESET=$'\033[0m'
+else
+    C_BOLD=""; C_DIM=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_CYAN=""; C_RESET=""
+fi
+
+say()  { printf '%s\n' "$*"; }
+step() { printf '  %s•%s %s\n' "$C_CYAN" "$C_RESET" "$*"; }
+ok()   { printf '  %s✔%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn() { printf '  %s!%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+die()  { printf '%sError:%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; exit 1; }
+
+usage() {
+    cat <<'USAGE'
+Use: bash setup [install | uninstall] [-y | --yes] [-h | --help]
+
+  (not arguments)   show a interactive menu
+  install            install GybinScript
+  uninstall          unistall GybinScript
+  -y, --yes          not confirmations
+
+Run in the Linux desktop and in Termux environment (Android).
+USAGE
+}
+
+confirm() {
+    [ "$ASSUME_YES" = 1 ] && return 0
+    local reply
+    read -r -p "$1 [s/N]: " reply || return 1
+    case "$reply" in s|S|si|Si|SI|sí|Sí|y|Y|yes|Yes) return 0 ;; *) return 1 ;; esac
+}
+
+# --- environment ----------------------------------------------------------------
+
+detect_environment() {
+    if [ -n "${TERMUX_VERSION:-}" ] || [[ "${PREFIX:-}" == */com.termux/* ]]; then
+        ENVIRONMENT="termux"
+        if [ -z "${PREFIX:-}" ] || [ -z "${HOME:-}" ]; then
+            die "Impossible determinate \$PREFIX / \$HOME in Termux."
+        fi
+    elif [ "$(uname -s)" = "Linux" ]; then
+        ENVIRONMENT="linux"
+    else
+        die "Not compatible system ($(uname -s)). This installator just running in Linux and Termux."
+    fi
+}
+
+define_paths() {
+    if [ "$ENVIRONMENT" = "termux" ]; then
+        INSTALL_DIR="$PREFIX/opt/GybinScript"
+        BIN_PATH="$PREFIX/bin/Gybin"
+        ICON_THEME_DIR="$PREFIX/share/icons/hicolor"
+        MIME_DIR="$PREFIX/share/mime"
+        DESKTOP_DIR="$PREFIX/share/applications"
+        TARGET_USER=""
+        TARGET_HOME="$HOME"
+    else
+        INSTALL_DIR="$ROOT/opt/GybinScript"
+        BIN_PATH="$ROOT/usr/bin/Gybin"
+        ICON_THEME_DIR="$ROOT/usr/share/icons/hicolor"
+        MIME_DIR="$ROOT/usr/share/mime"
+        TARGET_USER="${SUDO_USER:-${USER:-$(id -un)}}"
+        if [ -n "$ROOT" ]; then
+            TARGET_HOME="$ROOT/home/$TARGET_USER"
+        else
+            TARGET_HOME="$(getent passwd "$TARGET_USER" 2>/dev/null | cut -d: -f6)"
+            [ -n "$TARGET_HOME" ] || TARGET_HOME="$HOME"
+        fi
+        DESKTOP_DIR="$TARGET_HOME/.local/share/applications"
+    fi
+}
+
+is_installed() { [ -d "$INSTALL_DIR" ]; }
+
+# Linux: install for all system and use sudo.
+ensure_privileges() {
+    [ "$ENVIRONMENT" = "linux" ] || return 0
+    [ -n "$ROOT" ] && return 0
+    [ "$(id -u)" -eq 0 ] && return 0
+    if command -v sudo >/dev/null 2>&1; then
+        say "This installations need admin perms; use sudo..."
+        local args=("$ACTION")
+        [ "$ASSUME_YES" = 1 ] && args+=("--yes")
+        exec sudo -E bash "$SCRIPT_PATH" "${args[@]}"
+    fi
+    die "This installations need admin perms. Run: sudo bash setup"
+}
+
+find_python() { command -v python3 2>/dev/null || command -v python 2>/dev/null; }
+
+ensure_python() {
+    PYTHON_BIN="$(find_python || true)"
+    [ -n "$PYTHON_BIN" ] && return 0
+    warn "Python is not installed, Gybin is execute with Python's  in Android."
+    if command -v pkg >/dev/null 2>&1 && confirm "Install now with 'pkg install python'?"; then
+        pkg install -y python || die "Impossible install Python."
+        PYTHON_BIN="$(find_python || true)"
+    fi
+    [ -n "$PYTHON_BIN" ] || die "Install Python and try execute back:  pkg install python"
+}
+
+check_not_shared_storage() {
+    case "$SOURCE_DIR" in
+        "$HOME"/storage/*|/storage/*|/sdcard/*|/storage/emulated/*)
+            die "Executing in share data in android  ($SOURCE_DIR).
+Esa carpeta se monta como 'noexec': lo instalado desde ahí no podría ejecutarse.
+Copia antes la carpeta al almacenamiento interno de Termux:
+    cp -r \"$SOURCE_DIR\" \"\$HOME/GybinScript-src\" && cd \"\$HOME/GybinScript-src\" && bash setup"
+            ;;
+    esac
+}
+
+safe_remove_install_dir() {
+    case "$INSTALL_DIR" in
+        ""|"/"|"$HOME"|"$ROOT"|"$ROOT/") die "Incorrect rute installation: '$INSTALL_DIR'" ;;
+    esac
+    [ "$(basename "$INSTALL_DIR")" = "GybinScript" ] || die "Incorrect rute installation: '$INSTALL_DIR'"
+    rm -rf -- "$INSTALL_DIR"
+}
+
+has_desktop_tools() {
+    local tool
+    for tool in xdg-mime update-mime-database gtk-update-icon-cache update-desktop-database; do
+        command -v "$tool" >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+
+# --- Paste ------------------------------------------------------------------
+
+should_exclude() {
+    case "$1" in
+        tests|examples|README*|__pycache__|.git|.github|.venv) return 0 ;;
+    esac
+    return 1
+}
+
+copy_files() {
+    if [ -d "$INSTALL_DIR" ]; then
+        step "Replace back installation..."
+        safe_remove_install_dir
+    fi
+    mkdir -p "$INSTALL_DIR" || die "Impossible make $INSTALL_DIR"
+    local item name
+    for item in "$SOURCE_DIR"/*; do
+        name="${item##*/}"
+        if should_exclude "$name"; then
+            continue
+        fi
+        cp -a "$item" "$INSTALL_DIR/" || die "Impossible paste $name"
+    done
+    find "$INSTALL_DIR" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
+    if [ "$ENVIRONMENT" = "linux" ] && [ -z "$ROOT" ] && [ -n "$TARGET_USER" ]; then
+        chown -R "$TARGET_USER":"$(id -gn "$TARGET_USER" 2>/dev/null || echo "$TARGET_USER")" "$INSTALL_DIR" 2>/dev/null || true
+    fi
+    ok "Paste files in $INSTALL_DIR"
+}
+
+# --- lanzador ---------------------------------------------------------------
+
+write_launcher() {
+    local shebang mode
+    if [ "$ENVIRONMENT" = "termux" ]; then
+        shebang="#!$PREFIX/bin/bash"
+        mode="python"
+    else
+        shebang="#!/usr/bin/env bash"
+        mode="binary"
+        local binary="$INSTALL_DIR/Core/Gybin"
+        if [ ! -x "$binary" ] || ! "$binary" --help >/dev/null 2>&1; then
+            mode="python"
+            warn "Not exist official bin ($(uname -m)); the launcher use Core/Source/Gybin.py"
+        fi
+        if [ "$mode" = "python" ]; then
+            PYTHON_BIN="$(find_python || true)"
+            [ -n "$PYTHON_BIN" ] || die "Not exists Python's bin: install python3 for use GybinScript."
+        fi
+    fi
+
+    mkdir -p "$(dirname "$BIN_PATH")" || die "Impossible make $(dirname "$BIN_PATH")"
+    {
+        printf '%s\n' "$shebang"
+        printf '# %s — generated by setup\n' "$LAUNCHER_MARKER"
+        if [ "$mode" = "binary" ]; then
+            printf 'exec "%s/Core/Gybin" "$@"\n' "$INSTALL_DIR"
+        else
+            printf 'exec "%s" "%s/Core/Source/Gybin.py" "$@"\n' "$PYTHON_BIN" "$INSTALL_DIR"
+        fi
+    } > "$BIN_PATH" || die "Impossible write in $BIN_PATH"
+    chmod 755 "$BIN_PATH"
+    if [ "$mode" = "binary" ]; then
+        ok "Launcher: $BIN_PATH  ->  Core/Gybin"
+    else
+        ok "Launcher: $BIN_PATH  ->  Core/Source/Gybin.py (con $PYTHON_BIN)"
+    fi
+}
+
+# --- .gbn -------------------------------------
+
+ico_to_png() {
+    "$PYTHON_BIN" - "$1" "$2" <<'PY'
+import struct, sys, zlib
+source, target = sys.argv[1], sys.argv[2]
+data = open(source, "rb").read()
+count = struct.unpack("<H", data[4:6])[0]
+best = None
+for index in range(count):
+    width, height, _c, _r, _p, bits, size, offset = struct.unpack("<BBBBHHII", data[6 + 16 * index:22 + 16 * index])
+    width = width or 256
+    if best is None or width > best[0]:
+        best = (width, size, offset)
+width, size, offset = best
+image = data[offset:offset + size]
+if image[:8] == b"\x89PNG\r\n\x1a\n":
+    open(target, "wb").write(image)
+    sys.exit(0)
+header = struct.unpack("<IiiHHIIiiII", image[:40])
+width, height, bits = header[1], header[2] // 2, header[4]
+if bits != 32:
+    sys.exit(1)
+pixels = image[40:40 + width * height * 4]
+rows = []
+for y in range(height - 1, -1, -1):
+    row = pixels[y * width * 4:(y + 1) * width * 4]
+    rgba = bytearray(len(row))
+    rgba[0::4], rgba[1::4], rgba[2::4], rgba[3::4] = row[2::4], row[1::4], row[0::4], row[3::4]
+    rows.append(b"\x00" + bytes(rgba))
+def chunk(kind, payload):
+    body = kind + payload
+    return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+       + chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
+open(target, "wb").write(png)
+PY
+}
+
+install_mime_icon() {
+    local source="$INSTALL_DIR/Gybin.ico"
+    local target_dir="$ICON_THEME_DIR/256x256/mimetypes"
+    if [ ! -f "$source" ]; then
+        warn "Gybin.ico Not found"
+        return
+    fi
+    mkdir -p "$target_dir"
+    PYTHON_BIN="$(find_python || true)"
+    if [ -n "$PYTHON_BIN" ] && ico_to_png "$source" "$target_dir/$MIME_ICON_NAME.png" 2>/dev/null; then
+        MIME_ICON_FILE="$target_dir/$MIME_ICON_NAME.png"
+        ok "Files icons for .gbn"
+    else
+        cp "$source" "$target_dir/$MIME_ICON_NAME.ico"
+        MIME_ICON_FILE="$target_dir/$MIME_ICON_NAME.ico"
+        warn "Impossible convert the icon to PNG (need python3)"
+    fi
+}
+
+install_mime_type() {
+    mkdir -p "$MIME_DIR/packages"
+    cat > "$MIME_DIR/packages/gybinscript.xml" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="$MIME_TYPE">
+    <comment>Script de Gybin</comment>
+    <glob pattern="*.gbn"/>
+    <icon name="$MIME_ICON_NAME"/>
+  </mime-type>
+</mime-info>
+EOF
+    ok ".gbn files registered"
+}
+
+install_desktop_entry() {
+    mkdir -p "$DESKTOP_DIR"
+    {
+        printf '[Desktop Entry]\n'
+        printf 'Type=Application\n'
+        printf 'Name=GybinScript\n'
+        printf 'Comment=Execute Gybin scripts (.gbn)\n'
+        printf 'Exec=%s %%f\n' "$BIN_PATH"
+        [ -n "$MIME_ICON_FILE" ] && printf 'Icon=%s\n' "$MIME_ICON_FILE"
+        printf 'Terminal=true\n'
+        printf 'NoDisplay=true\n'
+        printf 'MimeType=%s;\n' "$MIME_TYPE"
+        printf 'Categories=Development;\n'
+    } > "$DESKTOP_DIR/$DESKTOP_FILE_NAME"
+    chmod +x "$DESKTOP_DIR/$DESKTOP_FILE_NAME"
+    if [ "$ENVIRONMENT" = "linux" ] && [ -z "$ROOT" ] && [ -n "$TARGET_USER" ]; then
+        chown -R "$TARGET_USER":"$(id -gn "$TARGET_USER" 2>/dev/null || echo "$TARGET_USER")" "$TARGET_HOME/.local/share/applications" 2>/dev/null || true
+    fi
+    ok "Make \"open with GybinScript\" "
+}
+
+refresh_caches() {
+    [ -n "$ROOT" ] && return 0
+    command -v update-mime-database >/dev/null 2>&1 && { update-mime-database "$MIME_DIR" >/dev/null 2>&1 || true; }
+    command -v gtk-update-icon-cache >/dev/null 2>&1 && { gtk-update-icon-cache -f -t "$ICON_THEME_DIR" >/dev/null 2>&1 || true; }
+    command -v update-desktop-database >/dev/null 2>&1 && { update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true; }
+    return 0
+}
+
+set_default_application() {
+    [ -n "$ROOT" ] && return 0
+    command -v xdg-mime >/dev/null 2>&1 || return 0
+    if [ "$ENVIRONMENT" = "linux" ] && [ "$(id -u)" -eq 0 ] && [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != "root" ] && command -v su >/dev/null 2>&1; then
+        su - "$TARGET_USER" -c "xdg-mime default $DESKTOP_FILE_NAME $MIME_TYPE" >/dev/null 2>&1 || true
+    else
+        xdg-mime default "$DESKTOP_FILE_NAME" "$MIME_TYPE" >/dev/null 2>&1 || true
+    fi
+    ok "GybinScript is default program for .gbn files"
+}
+
+# Los instaladores anteriores dejaban un ícono "de aplicación" (apps/gybinscript.ico) que
+# no es de ningún archivo .gbn: se retira al instalar y al desinstalar.
+remove_legacy_icons() {
+    rm -f "$ICON_THEME_DIR/256x256/apps/gybinscript.ico"
+}
+
+install_integration() {
+    remove_legacy_icons
+    if [ "$ENVIRONMENT" = "termux" ] && ! has_desktop_tools; then
+        say "  Not Termux desktop"
+        say "   For use with Termux:X11 or other:  pkg install xdg-utils shared-mime-info desktop-file-utils)"
+        return
+    fi
+    install_mime_icon
+    install_mime_type
+    install_desktop_entry
+    refresh_caches
+    set_default_application
+}
+
+remove_integration() {
+    rm -f "$MIME_DIR/packages/gybinscript.xml" \
+          "$ICON_THEME_DIR/256x256/mimetypes/$MIME_ICON_NAME.png" \
+          "$ICON_THEME_DIR/256x256/mimetypes/$MIME_ICON_NAME.ico" \
+          "$DESKTOP_DIR/$DESKTOP_FILE_NAME"
+    remove_legacy_icons
+    # El programa por defecto que fijó xdg-mime vive en el mimeapps.list del usuario.
+    local mimeapps="$TARGET_HOME/.config/mimeapps.list"
+    if [ -f "$mimeapps" ]; then
+        sed -i "\\#^$MIME_TYPE=$DESKTOP_FILE_NAME\$#d" "$mimeapps" 2>/dev/null || true
+    fi
+    refresh_caches
+    ok "Remove integration with desktop"
+}
+
+# --- actions ---------------------------------------------------------------
+
+do_install() {
+    ensure_privileges
+    [ -f "$SOURCE_DIR/Core/Source/Gybin.py" ] || die "Not found Core/Source/Gybin.py for script ($SOURCE_DIR): Run from download GybinScript package."
+    [ "$SOURCE_DIR" = "$INSTALL_DIR" ] && die "Running from destiny directory ($INSTALL_DIR). Use from download directory."
+    if [ "$ENVIRONMENT" = "termux" ]; then
+        check_not_shared_storage
+        ensure_python
+    fi
+    if is_installed; then
+        confirm "GybinScript is installed in $INSTALL_DIR. Reinstall / update?" || { say "Aborted."; return 0; }
+    fi
+
+    say ""
+    say "${C_BOLD}Installing GybinScript${C_RESET} ($(describe_environment))"
+    copy_files
+    write_launcher
+    install_integration
+
+    if "$BIN_PATH" --help >/dev/null 2>&1; then
+        ok "$BIN_PATH running"
+    else
+        warn "Impossible comprobation $BIN_PATH --help; look the installation"
+    fi
+
+    say ""
+    say "${C_GREEN}Ready${C_RESET} GybinScript is installed."
+    say "  Dir:   $INSTALL_DIR"
+    say "  Command:   $BIN_PATH"
+    if [ "$ENVIRONMENT" = "termux" ]; then
+        say "  Open new session in Termux and try:  Gybin tu_script.gbn"
+    else
+        say "  Try:    Gybin tu_script.gbn"
+    fi
+    say "  For uninstall:  bash \"$INSTALL_DIR/setup\" uninstall"
+}
+
+do_uninstall() {
+    ensure_privileges
+    cd / || true
+    say ""
+    if ! is_installed; then
+        say "GybinScript not found $INSTALL_DIR: nothing for uninstall."
+        return 0
+    fi
+    confirm "Do you uninstall GybinScript from $INSTALL_DIR?" || { say "Aborted."; return 0; }
+
+    say "${C_BOLD}Uninstalling GybinScript${C_RESET} ($(describe_environment))"
+    if [ -e "$BIN_PATH" ] || [ -L "$BIN_PATH" ]; then
+        if grep -q "$LAUNCHER_MARKER" "$BIN_PATH" 2>/dev/null; then
+            rm -f "$BIN_PATH"
+            ok "Launcher deleted: $BIN_PATH"
+        else
+            warn "$BIN_PATH exists but not is GybinScript launcher"
+        fi
+    else
+        step "Not exists launcher in $BIN_PATH"
+    fi
+    remove_integration
+    safe_remove_install_dir
+    ok "Deleted: $INSTALL_DIR"
+    say ""
+    say "${C_GREEN}GybinScript is uninstalled.${C_RESET}"
+}
+
+describe_environment() {
+    if [ "$ENVIRONMENT" = "termux" ]; then echo "Termux · Android"; else echo "Linux"; fi
+}
+
+show_menu() {
+    local choice install_label="Install"
+    while true; do
+        is_installed && install_label="Reinstall / update" || install_label="Install"
+        say ""
+        say "${C_BOLD}=== GybinScript — installer ===${C_RESET}"
+        say "  Environment:  $(describe_environment)"
+        say "  Destiny:  $INSTALL_DIR"
+        if is_installed; then
+            say "  Status:   ${C_GREEN}installed${C_RESET}"
+        else
+            say "  Status:   ${C_DIM}not installed${C_RESET}"
+        fi
+        say ""
+        say "  1) $install_label"
+        say "  2) Uninstall"
+        say "  3) Exit"
+        say ""
+        read -r -p "Chose a option [1-3]: " choice || { echo; exit 0; }
+        case "$choice" in
+            1) ACTION="install"; return ;;
+            2) ACTION="uninstall"; return ;;
+            3|q|Q|salir) exit 0 ;;
+            *) say "Error: Option not exists." ;;
+        esac
+    done
+}
+
+# --- init -----------------------------------------------------------------
+
+for argument in "$@"; do
+    case "$argument" in
+        install|uninstall) ACTION="$argument" ;;
+        -y|--yes) ASSUME_YES=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; die "Unknown argument: $argument" ;;
+    esac
+done
+
+detect_environment
+define_paths
+[ -n "$ACTION" ] || show_menu
+case "$ACTION" in
+    install) do_install ;;
+    uninstall) do_uninstall ;;
+esac

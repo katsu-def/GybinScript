@@ -1,0 +1,244 @@
+-- Regression tests for engine fixes: and/or short-circuit, bound-method pointers, named
+-- parameters on methods, classes imported selectively, is_array/is_dict on empty collections,
+-- dict.clear(), several sub-annotations in parameter lists, and escaped backslashes at the end
+-- of a string.   Run from the repository root:   Gybin tests/Test_Engine_Fixes.gbn
+
+@from fixtures/fix_mod.gbn @use $$Widget, $$Parent, $$bump_function, $$read_function
+@from fixtures/fix_child.gbn @use $$Kid
+
+var passed: int = 0
+var failed: int = 0
+
+func check(label: str, actual: any, expected: any) -> NULL
+	if $actual == $expected
+		$passed += 1
+	else
+		$failed += 1
+		$print("FAIL  " + $label)
+		$print("      expected: " + $str($expected))
+		$print("      actual:   " + $str($actual))
+	end
+end
+
+-- 1. and / or short-circuit --------------------------------------------------------------
+
+var calls: int = 0
+
+func counted(result: bool) -> bool
+	$calls += 1
+	return $result
+end
+
+func test_short_circuit() -> NULL
+	var empty: array = []
+	var guarded: bool = $len($empty) > 0 and $empty[0] == 1
+	$check("and guards an index", $guarded, false)
+	var either: bool = $len($empty) == 0 or $empty[0] == 1
+	$check("or guards an index", $either, true)
+
+	$calls = 0
+	var a: bool = false and $counted(true)
+	$check("and stops at the first false", $calls, 0)
+	var b: bool = true or $counted(true)
+	$check("or stops at the first true", $calls, 0)
+	var c: bool = true and $counted(true)
+	var d: bool = false or $counted(false)
+	$check("operands that are needed still run", $calls, 2)
+	$check("results stay plain booleans", [$a, $b, $c, $d], [false, true, true, false])
+	var chain: bool = true and true and $counted(false) and $counted(true)
+	$check("chains stop at the first deciding operand", [$chain, $calls], [false, 3])
+	$check("a guard on a string index", "" != "" and "" [0] == "x", false)
+end
+
+-- 2 + 3. bound-method pointers and named parameters on methods --------------------------------
+
+class Calc
+	var table: array = []
+
+	func init() -> NULL
+		$self.table = [$$self.plus_one]
+	end
+
+	func plus_one(a: int) -> int
+		return $a + 1
+	end
+
+	func scaled(a: int, ?scale: int, ?!tags: str) -> int
+		if $scale is NULL
+			$scale = 1
+		end
+		return $a * $scale + $len($tags)
+	end
+end
+
+event pinged(n: int)
+var heard: int = 0
+
+func test_methods_and_pointers() -> NULL
+	var calc: Calc = $Calc()
+	var p: ptr = $calc.table[0]
+	$check("pointer to a method is callable", $p.is_callable, true)
+	$check("pointer to a method can be called", $p.call(4), 5)
+	var typed: ptr[func] = $p
+	$check("ptr[func] accepts a pointer to a method", $typed.call(1), 2)
+
+	$check("method without named args", $calc.scaled(5), 5)
+	$check("method with a named parameter", $calc.scaled(5, $scale=3), 15)
+	$check("method with a named rest parameter", $calc.scaled(5, $scale=2, $tags=["a", "b"]), 12)
+	var scaled_ptr: ptr = $$calc.scaled
+	$check("named parameters through ptr.call", $scaled_ptr.call(5, $scale=4), 20)
+
+	$heard = 0
+	$pinged.connect($$calc.plus_one)
+	$pinged.emit(1)
+	$check("a method pointer can be connected to an event", $pinged.last_connection.name, "calc.plus_one")
+end
+
+-- 4. classes imported selectively --------------------------------------------------------------
+
+func test_imported_classes() -> NULL
+	var w: Widget = $Widget()
+	$check("init sees the module's imports", $w.n, 100)
+	$check("a later method sees the module's imports", $w.doubled(), 200)
+
+	$bump_function()
+	$w.bump_method()
+	$bump_function()
+	$check("function and method share one module global", [$read_function(), $w.read_method()], [12, 12])
+
+	var k: Kid = $Kid()
+	$check("child imported alone: parent found, inherited init", $k.seeded, 101)
+	$check("inherited method keeps resolving through the parent's module", $k.describe(), 201)
+	$check("child's own method", $k.kid_only(), 5)
+	var p: Parent = $Parent()
+	$check("parent used directly", $p.describe(), 201)
+end
+
+-- 5. is_array / is_dict on empty collections ---------------------------------------------------
+
+func test_empty_collections() -> NULL
+	$check("empty array is an array", $is_array([]), true)
+	$check("empty dict is a dict", $is_dict({}), true)
+	$check("array with items", $is_array([1, 2]), true)
+	$check("dict with items", $is_dict({"a": 1}), true)
+	$check("an int is neither", [$is_array(5), $is_dict(5)], [false, false])
+	$check("NULL is neither", [$is_array(NULL), $is_dict(NULL)], [false, false])
+	$check("an empty array is not a dict", $is_dict([]), false)
+	$check("an empty dict is not an array", $is_array({}), false)
+end
+
+-- 6. dict.clear() ---------------------------------------------------------------------------------
+
+func test_dict_clear() -> NULL
+	var d: dict = {"a": 1, "b": 2}
+	var alias: dict = $d
+	$d.clear()
+	$check("clear empties the dict", $len($d), 0)
+	$check("clear works in place (aliases see it)", $len($alias), 0)
+	$d["z"] = 9
+	$check("a cleared dict is usable again", $alias, {"z": 9})
+	var typed: dict[int] = {"x": 1}
+	$typed.clear()
+	$typed["y"] = 5
+	$check("typed dict after clear", $typed, {"y": 5})
+	var arr: array = [1, 2, 3]
+	$arr.clear()
+	$check("array.clear still works", $len($arr), 0)
+end
+
+-- 7. several sub-annotations in parameter lists -------------------------------------------------
+
+var level: int = 5
+
+func p_array(a: array[int, str]) -> int
+	return $len($a)
+end
+
+func p_dict(d: dict[int, str]) -> int
+	return $len($d)
+end
+
+func p_ptr(p: ptr[var, const][int, float]) -> int
+	return 1
+end
+
+func p_mixed(x: int, a: array[int, str], y: int) -> int
+	return $x + $y
+end
+
+func p_two_ptrs(p: ptr[var, const][int, float], q: ptr[func, var]) -> int
+	return 2
+end
+
+func p_size(a: array[int, str][3]) -> int
+	return $len($a)
+end
+
+func p_rest(!rest[4]: array[int, str]) -> int
+	return $len($rest)
+end
+
+func p_named(a: int, ?opts: array[int, str], ?!tags[2]: array[str, int]) -> int
+	return $len($opts) + $len($tags)
+end
+
+func p_returns(x: int) -> array[int, str]
+	return [$x, "a"]
+end
+
+event shaped(a: array[int, str], p: ptr[var, const][int, float])
+var shape_len: int = 0
+
+func on_shaped(a: array, p: ptr) -> NULL
+	$shape_len = $len($a)
+end
+
+class Box
+	func put(a: array[int, str], b: dict[int, str]) -> int
+		return $len($a) + $len($b)
+	end
+end
+
+func test_sub_annotations() -> NULL
+	$check("array[int, str]", $p_array([1, "a"]), 2)
+	$check("dict[int, str]", $p_dict({"a": 1}), 1)
+	$check("ptr[var, const][int, float]", $p_ptr($$level), 1)
+	$check("between ordinary parameters", $p_mixed(1, [1, "x"], 2), 3)
+	$check("two multi-bracket pointers", $p_two_ptrs($$level, $$p_array), 2)
+	$check("array[int, str][3]", $p_size([1, "a", 3]), 3)
+	$check("rest parameter with several element types", $p_rest(1, "b", 3), 3)
+	$check("named and named-rest parameters", $p_named(1, $opts=[1, "a", 2], $tags=["x", 3]), 5)
+	$check("return annotation", $p_returns(3), [3, "a"])
+	$shaped.connect($$on_shaped)
+	$shaped.emit([1, "b"], $$level)
+	$check("event declared with several sub-annotations", $shape_len, 2)
+	var box: Box = $Box()
+	$check("class method", $box.put([1, "a"], {"k": 1}), 3)
+end
+
+-- 8. a string that ends in an escaped backslash ---------------------------------------------------
+
+func test_escapes() -> NULL
+	$check("backslash alone in a call", $str("\\"), "\\")
+	$check("backslash then quote in one call", $len("\\" + "\""), 2)
+	$check("two escaped backslashes compared", "\\" == "\\", true)
+	$check("path ending in a backslash", $len("c:\\dir\\"), 7)
+	$check("escaped quote after an escaped backslash", $len("a\\\"b"), 4)
+	$check("four backslashes", $len("x\\\\"), 3)
+end
+
+func init() -> NULL
+	$test_short_circuit()
+	$test_methods_and_pointers()
+	$test_imported_classes()
+	$test_empty_collections()
+	$test_dict_clear()
+	$test_sub_annotations()
+	$test_escapes()
+	$print(f"Engine fix tests: {$passed} passed, {$failed} failed")
+	if $failed > 0
+		$exit()
+	end
+end
+
+run

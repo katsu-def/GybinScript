@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -60,10 +61,65 @@ def _builtin_reprint(*args: Any, sep: str = " ", end: str = "", flush: bool = Tr
     print(f"\r{text}\x1b[K", end=end, flush=flush, **kwargs)
 
 
+def _builtin_input(prompt: Any = "") -> str:
+    """The native behind stdutils' input(): shows `prompt`, returns the typed line."""
+    return input(str(prompt))
+
+
+def _read_single_key() -> str:
+    """One key press, without waiting for Enter. Falls back to one character of the stream when
+    stdin is not a terminal (a pipe, a file), where there is no key to wait for."""
+    if not sys.stdin.isatty():
+        char = sys.stdin.read(1)
+        if char == "":
+            raise EOFError("EOF when reading a line")
+        return char
+    try:
+        import msvcrt  # Windows
+    except ImportError:
+        import termios
+        import tty
+
+        descriptor = sys.stdin.fileno()
+        saved = termios.tcgetattr(descriptor)
+        try:
+            tty.setcbreak(descriptor)  # no line buffering, no echo — but Ctrl+C still interrupts
+            return sys.stdin.read(1)
+        finally:
+            termios.tcsetattr(descriptor, termios.TCSADRAIN, saved)
+    char = msvcrt.getwch()
+    if char in ("\x00", "\xe0"):  # an arrow / function key: two codes, none of them text
+        msvcrt.getwch()
+        return ""
+    if char == "\x03":
+        raise KeyboardInterrupt
+    return char
+
+
+def _builtin_input_key(prompt: Any = "") -> str:
+    """input() with `$auto_intro=true`: the first key pressed ends the entry, as if Enter had been
+    pressed right after it. The key is echoed and returned alone; Enter itself returns \"\"."""
+    print(str(prompt), end="", flush=True)
+    key = _read_single_key()
+    if key == "\x04":  # Ctrl+D
+        raise EOFError("EOF when reading a line")
+    if key in ("\r", "\n"):
+        print()
+        return ""
+    print(key)
+    return key
+
+
+# Both wait for the keyboard: an `#async` thread calling them must not hold the others up.
+_builtin_input.gbn_blocking = True
+_builtin_input_key.gbn_blocking = True
+
+
 BUILTIN_FUNCTIONS: dict[str, Any] = {
     "print": print,
     "reprint": _builtin_reprint,
-    "_input": input,
+    "_input": _builtin_input,
+    "_input_key": _builtin_input_key,
     "int": int,
     "float": float,
     "str": str,
@@ -83,6 +139,17 @@ def read_file(file_path: str) -> str:
         return file.read()
 
 
+def _is_escaped_at(text: str, index: int) -> bool:
+    """True when text[index] is preceded by an ODD number of consecutive backslashes (see
+    Core.source_tools.is_escaped_at — duplicated here to keep this module stdlib-only)."""
+    backslashes = 0
+    position = index - 1
+    while position >= 0 and text[position] == "\\":
+        backslashes += 1
+        position -= 1
+    return backslashes % 2 == 1
+
+
 def _net_bracket_depth(line: str) -> int:
     """Net change in (), [], {} nesting depth contributed by one physical line's real
     code. Ignores bracket characters inside string literals and anything after a `--`
@@ -96,7 +163,7 @@ def _net_bracket_depth(line: str) -> int:
     while i < len(line):
         char = line[i]
         if in_string is not None:
-            if char == in_string and (i == 0 or line[i - 1] != "\\"):
+            if char == in_string and not _is_escaped_at(line, i):
                 in_string = None
             i += 1
             continue

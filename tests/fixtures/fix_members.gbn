@@ -1,0 +1,25 @@
+-- Fixture for Test_Class_Members.gbn: classes declaring their own enums and events, in a module
+-- the test imports selectively.
+class Lamp
+	enum Mode = {OFF, ON, DIM}
+	event switched(mode: int)
+	var mode: int = 0
+
+	func set_mode(new_mode: int) -> NULL
+		$self.mode = $new_mode
+		$switched.emit($new_mode)
+	end
+
+	func is_on() -> bool
+		return $self.mode != $Mode.OFF
+	end
+end
+
+class Chandelier extends Lamp
+	enum Style = {MODERN, CLASSIC}
+	var style: int = 0
+
+	func classic() -> NULL
+		$self.style = $Style.CLASSIC
+	end
+end

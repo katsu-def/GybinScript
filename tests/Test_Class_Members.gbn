@@ -1,0 +1,198 @@
+-- Enums and events declared INSIDE a class: reachable from its methods (bare name), from an
+-- instance (`$obj.Name`, `$self.Name`) and, for enums, from the class itself (`$Class.Name`).
+-- Run from the repository root:   Gybin tests/Test_Class_Members.gbn
+
+@from fixtures/fix_members.gbn @use $$Lamp, $$Chandelier
+
+var passed: int = 0
+var failed: int = 0
+
+func check(label: str, actual: any, expected: any) -> NULL
+	if $actual == $expected
+		$passed += 1
+	else
+		$failed += 1
+		$print("FAIL  " + $label)
+		$print("      expected: " + $str($expected))
+		$print("      actual:   " + $str($actual))
+	end
+end
+
+class Door
+	enum State = {CLOSED, OPEN, LOCKED}
+	event opened(by: str)
+	var state: int = 0
+	var seen_by: str = ""
+
+	func init() -> NULL
+		$self.state = $State.CLOSED
+	end
+
+	func open(who: str) -> NULL
+		var target: State = $State.OPEN
+		$self.state = $target
+		$opened.emit($who)
+	end
+
+	func lock() -> NULL
+		$self.state = $self.State.LOCKED
+	end
+
+	func is_open() -> bool
+		return $self.state == $State.OPEN
+	end
+
+	func listen() -> NULL
+		$self.opened.connect($$self.remember)
+	end
+
+	func remember(by: str) -> NULL
+		$self.seen_by = $by
+	end
+end
+
+class Child extends Door
+	enum Extra = {A, B}
+	func extra_b() -> int
+		return $Extra.B + $State.LOCKED
+	end
+end
+
+var heard: array = []
+
+func on_opened(by: str) -> NULL
+	$heard.append($by)
+end
+
+func test_inside_methods() -> NULL
+	var d: Door = $Door()
+	$check("enum read by bare name in init", $d.state, 0)
+	$d.open("ana")
+	$check("enum read by bare name in a method", $d.is_open(), true)
+	$d.lock()
+	$check("enum read through $self.Name", $d.state, 2)
+end
+
+func test_through_an_instance() -> NULL
+	var d: Door = $Door()
+	$check("instance.Enum.Member", $d.State.LOCKED, 2)
+	$check("enum null member", $d.State.null, -1)
+	$heard = []
+	$d.opened.connect($$on_opened)
+	$d.open("ana")
+	$d.open("bob")
+	$check("instance.event.connect / emit from a method", $heard, ["ana", "bob"])
+	$check("event last_connection", $d.opened.last_connection.name, "on_opened")
+	$d.opened.disconnect($$on_opened)
+	$d.open("carl")
+	$check("event disconnect", $heard, ["ana", "bob"])
+
+	var other: Door = $Door()
+	$other.listen()
+	$other.open("dora")
+	$check("a method pointer can be connected to the instance's own event", $other.seen_by, "dora")
+	$check("a listener of one instance does not hear another", $d.seen_by, "")
+end
+
+func test_events_are_per_instance() -> NULL
+	var a: Door = $Door()
+	var b: Door = $Door()
+	$heard = []
+	$a.opened.connect($$on_opened)
+	$b.open("only b")
+	$check("b's emit does not reach a's handler", $heard, [])
+	$a.open("a")
+	$check("a's emit does", $heard, ["a"])
+end
+
+func test_through_the_class() -> NULL
+	$check("Class.Enum.Member", $Door.State.OPEN, 1)
+	$check("Class.Enum.null", $Door.State.null, -1)
+	$check("inherited enum through the child class", $Child.State.LOCKED, 2)
+	$check("child's own enum through the child class", $Child.Extra.B, 1)
+	$check("parent class does not see the child's enum", $Door.State.CLOSED, 0)
+	var iterated: int = 0
+	for member in $Door.State
+		$iterated += 1
+	end
+	$check("iterating a class enum", $iterated, 3)
+	$check("membership operator on a class enum", 2 in $Door.State, true)
+
+	try
+		$print($Door.opened)
+		$check("a class-level event is rejected", true, false)
+	except $$AttributeError -> e
+		$check("a class-level event is rejected", $e.count("event"), 1)
+	end
+	try
+		$print($Door.state)
+		$check("a class-level field is rejected", true, false)
+	except $$AttributeError
+		$check("a class-level field is rejected", true, true)
+	end
+	try
+		$print($Door.nothing)
+		$check("an unknown class member is rejected", true, false)
+	except $$AttributeError
+		$check("an unknown class member is rejected", true, true)
+	end
+end
+
+func test_inheritance() -> NULL
+	var c: Child = $Child()
+	$check("child method sees its own and the inherited enum", $c.extra_b(), 3)
+	$check("inherited enum through the child instance", $c.State.OPEN, 1)
+	$heard = []
+	$c.opened.connect($$on_opened)
+	$c.open("eve")
+	$check("inherited event", $heard, ["eve"])
+end
+
+func test_imported_classes() -> NULL
+	var lamp: Lamp = $Lamp()
+	$lamp.set_mode($Lamp.Mode.DIM)
+	$check("imported class: enum through the class", $lamp.mode, 2)
+	$check("imported class: bare enum name in its method", $lamp.is_on(), true)
+	$check("imported class: enum through the instance", $lamp.Mode.ON, 1)
+	$heard = []
+	$lamp.switched.connect($$on_switched)
+	$lamp.set_mode(0)
+	$check("imported class: event emitted from its method", $heard, [0])
+
+	var big: Chandelier = $Chandelier()
+	$big.classic()
+	$check("child of an imported class: own enum in own method", $big.style, 1)
+	$check("child of an imported class: inherited enum through the class", $Chandelier.Mode.DIM, 2)
+	$big.set_mode(1)
+	$check("child of an imported class: inherited method uses the parent's enum", $big.is_on(), true)
+end
+
+func on_switched(mode: int) -> NULL
+	$heard.append($mode)
+end
+
+func test_wrong_event_arguments() -> NULL
+	var d: Door = $Door()
+	try
+		$d.opened.emit("a", "b")
+		$check("emit checks the argument count", true, false)
+	except
+		$check("emit checks the argument count", true, true)
+	end
+end
+
+func init() -> NULL
+	$test_inside_methods()
+	$test_through_an_instance()
+	$test_events_are_per_instance()
+	$test_through_the_class()
+	$test_inheritance()
+	$test_imported_classes()
+	$test_wrong_event_arguments()
+	$print(f"Class member tests: {$passed} passed, {$failed} failed")
+	if $failed > 0
+		$exit()
+	end
+end
+
+run

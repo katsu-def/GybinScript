@@ -1,0 +1,117 @@
+-- Bitwise library for GBN
+-- GybinScript has no bitwise operators, so this exposes them as plain functions.
+-- Every function works on NON-NEGATIVE integers of an explicit bit WIDTH (default
+-- 16), the way a hardware register would: results are always masked to that width
+-- (`_bnot(0)` is 65535, not -1). Use _to_signed()/_to_unsigned() to switch views.
+
+@from .bits.py @as __bp
+
+-- AND / OR / XOR -------------------------------------------------------------
+
+func _band(_a: int, _b: int) -> int
+	return $__bp.band($_a, $_b)
+end
+
+func _bor(_a: int, _b: int) -> int
+	return $__bp.bor($_a, $_b)
+end
+
+func _bxor(_a: int, _b: int) -> int
+	return $__bp.bxor($_a, $_b)
+end
+
+-- NOT within a width (default 16 bits)
+func _bnot(_value: int, _width: int) -> int
+	if $_width is NULL
+		$_width = 16
+	end
+	return $__bp.bnot($_value, $_width)
+end
+
+-- Shifts and rotations ---------------------------------------------------------
+
+-- Left shift, truncated to the width (default 16)
+func _shl(_value: int, _amount: int, _width: int) -> int
+	if $_width is NULL
+		$_width = 16
+	end
+	return $__bp.shl($_value, $_amount, $_width)
+end
+
+func _shr(_value: int, _amount: int) -> int
+	return $__bp.shr($_value, $_amount)
+end
+
+func _rotl(_value: int, _amount: int, _width: int) -> int
+	if $_width is NULL
+		$_width = 16
+	end
+	return $__bp.rotl($_value, $_amount, $_width)
+end
+
+func _rotr(_value: int, _amount: int, _width: int) -> int
+	if $_width is NULL
+		$_width = 16
+	end
+	return $__bp.rotr($_value, $_amount, $_width)
+end
+
+-- Single bits ---------------------------------------------------------------
+
+func _bit_get(_value: int, _index: int) -> int
+	return $__bp.bit_get($_value, $_index)
+end
+
+func _bit_set(_value: int, _index: int) -> int
+	return $__bp.bit_set($_value, $_index)
+end
+
+func _bit_clear(_value: int, _index: int) -> int
+	return $__bp.bit_clear($_value, $_index)
+end
+
+func _popcount(_value: int) -> int
+	return $__bp.popcount($_value)
+end
+
+-- Signed <-> unsigned views of the same bits ---------------------------------
+
+func _to_signed(_value: int, _width: int) -> int
+	if $_width is NULL
+		$_width = 16
+	end
+	return $__bp.to_signed($_value, $_width)
+end
+
+func _to_unsigned(_value: int, _width: int) -> int
+	if $_width is NULL
+		$_width = 16
+	end
+	return $__bp.to_unsigned($_value, $_width)
+end
+
+-- Text conversions ----------------------------------------------------------
+
+-- Zero-padded uppercase hex: _to_hex(255, 4) -> "00FF"
+func _to_hex(_value: int, _digits: int) -> str
+	if $_digits is NULL
+		$_digits = 1
+	end
+	return $__bp.to_hex($_value, $_digits)
+end
+
+-- Zero-padded binary: _to_bin(5, 8) -> "00000101"
+func _to_bin(_value: int, _digits: int) -> str
+	if $_digits is NULL
+		$_digits = 1
+	end
+	return $__bp.to_bin($_value, $_digits)
+end
+
+func _from_hex(_text: str) -> int
+	return $__bp.from_hex($_text)
+end
+
+func _from_bin(_text: str) -> int
+	return $__bp.from_bin($_text)
+end

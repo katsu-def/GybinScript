@@ -65,7 +65,7 @@ def _interpreter_invocation() -> list[str]:
     return [python_cmd, str(parser_path)]
 
 
-def _create_wrapper_executable(gbn_path: Path, name: str | None = None) -> Path:
+def _create_wrapper_executable(gbn_path: Path, name: str | None = None, no_stdutils: bool = False) -> Path:
     """Dispatch to the platform-appropriate wrapper.
 
     Windows has no concept of the POSIX executable bit nor of shebang lines, and
@@ -75,22 +75,25 @@ def _create_wrapper_executable(gbn_path: Path, name: str | None = None) -> Path:
     wrapper, which is directly executable once chmod'ed.
     """
     if os.name == "nt":
-        return _create_windows_wrapper(gbn_path, name=name)
-    return _create_unix_wrapper(gbn_path, name=name)
+        return _create_windows_wrapper(gbn_path, name=name, no_stdutils=no_stdutils)
+    return _create_unix_wrapper(gbn_path, name=name, no_stdutils=no_stdutils)
 
 
-def _create_unix_wrapper(gbn_path: Path, name: str | None = None) -> Path:
+def _create_unix_wrapper(gbn_path: Path, name: str | None = None, no_stdutils: bool = False) -> Path:
     executable_path = gbn_path.with_name(name) if name else gbn_path.with_suffix("")
     bundle_dir = _bundle_dependencies_for_wrapper(gbn_path)
     invocation = " ".join(f'"{part}"' for part in _interpreter_invocation())
     env_line = f'export GYBIN_BUNDLE_DIR="{bundle_dir}"\n' if bundle_dir is not None else ""
-    wrapper = f"#!/usr/bin/env bash\n{env_line}exec {invocation} \"{gbn_path.resolve()}\" \"$@\"\n"
+    # --nstdu is baked in BEFORE the user's own arguments: a program compiled without the
+    # standard library never loads it, whatever it is later run with.
+    baked_flags = " --nstdu" if no_stdutils else ""
+    wrapper = f"#!/usr/bin/env bash\n{env_line}exec {invocation} \"{gbn_path.resolve()}\"{baked_flags} \"$@\"\n"
     executable_path.write_text(wrapper, encoding="utf-8")
     executable_path.chmod(executable_path.stat().st_mode | 0o111)
     return executable_path
 
 
-def _create_windows_wrapper(gbn_path: Path, name: str | None = None) -> Path:
+def _create_windows_wrapper(gbn_path: Path, name: str | None = None, no_stdutils: bool = False) -> Path:
     # Unlike Unix, Windows needs a recognized extension to actually be runnable
     # (double-click or bare `name` in cmd.exe) — a bare, extension-less file is
     # just inert data to it, so `.bat` here is not cosmetic, it's required.
@@ -101,12 +104,13 @@ def _create_windows_wrapper(gbn_path: Path, name: str | None = None) -> Path:
     # `%*` forwards all arguments through, mirroring "$@" in the bash wrapper.
     # CRLF line endings, since plain "\n" in a .bat can confuse some legacy
     # Windows command-line tooling even though modern cmd.exe tolerates it.
-    wrapper = f'@echo off\r\n{env_line}{invocation} "{gbn_path.resolve()}" %*\r\n'
+    baked_flags = " --nstdu" if no_stdutils else ""
+    wrapper = f'@echo off\r\n{env_line}{invocation} "{gbn_path.resolve()}"{baked_flags} %*\r\n'
     executable_path.write_text(wrapper, encoding="utf-8", newline="")
     return executable_path
 
 
-def _write_pyinstaller_stub(stub_path: Path, payload_name: str) -> None:
+def _write_pyinstaller_stub(stub_path: Path, payload_name: str, no_stdutils: bool = False) -> None:
     stub_code = f"""#!/usr/bin/env python3
 from __future__ import annotations
 
@@ -114,6 +118,8 @@ import sys
 from pathlib import Path
 
 PAYLOAD_NAME = {payload_name!r}
+# Flags fixed at compile time (the user's own arguments come after them and cannot undo them).
+BAKED_FLAGS = {["--nstdu"] if no_stdutils else []!r}
 
 
 def get_base_path() -> Path:
@@ -127,7 +133,7 @@ def main() -> None:
     payload_path = base_path / PAYLOAD_NAME
     if not payload_path.exists():
         raise FileNotFoundError(f"Embedded script not found: {payload_name}")
-    sys.argv = [sys.argv[0], str(payload_path)] + sys.argv[1:]
+    sys.argv = [sys.argv[0], str(payload_path)] + BAKED_FLAGS + sys.argv[1:]
     import Core.Gybin as parser
     parser.main()
 
@@ -410,6 +416,7 @@ def compile_to_executable(
     name: str | None = None,
     add_data: list[str] | None = None,
     icon: str | None = None,
+    no_stdutils: bool = False,
 ) -> Path:
     # PyInstaller's own --onefile output is always "<name>.exe" on Windows and a
     # bare "<name>" everywhere else; `output_stem` is what we hand to PyInstaller
@@ -437,15 +444,16 @@ def compile_to_executable(
                 "Note: --ad/--i only apply to a real PyInstaller build and are ignored for this wrapper.",
                 file=sys.stderr,
             )
-        return _create_wrapper_executable(gbn_path, name=name)
+        return _create_wrapper_executable(gbn_path, name=name, no_stdutils=no_stdutils)
 
     pyinstaller_exe, package_dir = build_inputs
     stdutils_path = get_resource_path("stdutils.gbn")
 
     # Discover all imported libraries recursively (all supported types, including transitive deps)
     imported_libs = _collect_imported_gbn_libs(gbn_path)
-    # Also scan stdutils for transitive deps so its dependencies get bundled too
-    if stdutils_path.exists():
+    # Also scan stdutils for transitive deps so its dependencies get bundled too (not needed
+    # when it is not going to be loaded at all: --nstdu)
+    if stdutils_path.exists() and not no_stdutils:
         stdutils_deps = _collect_imported_gbn_libs(stdutils_path)
         already = {str(p) for p in imported_libs}
         for dep in stdutils_deps:
@@ -474,7 +482,7 @@ def compile_to_executable(
         payload_path.write_text(gbn_path.read_text(encoding="utf-8"), encoding="utf-8")
 
         stub_path = temp_dir_path / "run_gybin.py"
-        _write_pyinstaller_stub(stub_path, payload_name)
+        _write_pyinstaller_stub(stub_path, payload_name, no_stdutils=no_stdutils)
 
         dist_dir = temp_dir_path / "dist"
         build_dir = temp_dir_path / "build"
@@ -511,7 +519,7 @@ def compile_to_executable(
         # used to let get_resource_path() pick up an external override, which
         # is a code-injection vector since stdutils.gbn loads automatically on
         # every run.
-        if stdutils_path.exists():
+        if stdutils_path.exists() and not no_stdutils:
             staged_stdutils_path = _stage_for_add_data(temp_dir_path / "stdutils_staging", stdutils_path)
             if staged_stdutils_path is not None:
                 cmd += ["--add-data", f"{staged_stdutils_path}{os.pathsep}."]
@@ -563,7 +571,7 @@ def compile_to_executable(
             print("PyInstaller failed, falling back to wrapper executable.", file=sys.stderr)
             if exc.stderr:
                 print(exc.stderr.decode("utf-8", errors="replace"), file=sys.stderr)
-            return _create_wrapper_executable(gbn_path, name=name)
+            return _create_wrapper_executable(gbn_path, name=name, no_stdutils=no_stdutils)
 
         # On Windows, PyInstaller names its --onefile output "<name>.exe" even
         # though we passed --name without an extension; executable_path.name
@@ -586,7 +594,9 @@ def compile_to_executable(
         # de inyeccion de codigo para cualquiera con acceso de escritura a esa
         # carpeta. La unica copia "de verdad" del stdlib que el binario usara
         # es la que viaja dentro de el.
-        if stdutils_path.exists():
+        if no_stdutils:
+            print("Compiled with --nstdu: the executable will never import the standard library.", file=sys.stderr)
+        elif stdutils_path.exists():
             print("Standard library embedded inside the executable.", file=sys.stderr)
 
         return executable_path

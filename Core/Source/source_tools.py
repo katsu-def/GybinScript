@@ -235,6 +235,20 @@ def parse_annotation_legacy(annotation: str) -> str:
     return base_type
 
 
+def is_escaped_at(text: str, index: int) -> bool:
+    """True when the character at `index` is escaped, i.e. preceded by an ODD number of
+    consecutive backslashes. Looking only at the single previous character (the old check)
+    misread `"\\\\"` — a string that ends in an escaped backslash — as an escaped closing quote,
+    so the string never ended and everything after it (a `)`, the block's `end`...) was
+    swallowed into it."""
+    backslashes = 0
+    position = index - 1
+    while position >= 0 and text[position] == "\\":
+        backslashes += 1
+        position -= 1
+    return backslashes % 2 == 1
+
+
 def replace_pointer_syntax(expression: str) -> str:
     result: list[str] = []
     i = 0
@@ -243,7 +257,7 @@ def replace_pointer_syntax(expression: str) -> str:
         char = expression[i]
         if in_string is not None:
             result.append(char)
-            if char == in_string and (i == 0 or expression[i - 1] != "\\"):
+            if char == in_string and not is_escaped_at(expression, i):
                 in_string = None
             i += 1
             continue
@@ -329,6 +343,43 @@ def parse_constant_declaration(source: str) -> tuple[str, str, str]:
     return name, annotation, right
 
 
+def split_top_level_commas(text: str) -> list[str]:
+    """Split `text` on commas that are NOT nested inside (), [] or {} and not inside a
+    quoted string, dropping empty pieces. This is what lets one parameter carry several
+    sub-annotations — `func f(a: array[int, str], p: ptr[var, const][int, float])` is two
+    parameters, not four — and keeps `$f(1, [2, 3], "a,b")` at three arguments."""
+    parts: list[str] = []
+    current: list[str] = []
+    depth = 0
+    in_string: str | None = None
+    escaped = False
+    for char in text:
+        if in_string is not None:
+            current.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == in_string:
+                in_string = None
+            continue
+        if char in ('"', "'"):
+            in_string = char
+            current.append(char)
+            continue
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        if char == "," and depth == 0:
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+    parts.append("".join(current))
+    return [part.strip() for part in parts if part.strip()]
+
+
 def parse_function_header(line: str) -> tuple[str, list[str], str]:
     header = line.strip()[len("func"):].strip()
     if "(" not in header or (")" not in header and "->" not in header):
@@ -350,7 +401,7 @@ def parse_function_header(line: str) -> tuple[str, list[str], str]:
     name, args_text = func_part.split("(", 1)
     name = name.strip()
     args_text = args_text[:-1].strip()  # remove trailing )
-    params = [arg.strip() for arg in args_text.split(",") if arg.strip()] if args_text else []
+    params = split_top_level_commas(args_text) if args_text else []
     if not name:
         raise SyntaxError("Invalid function header: missing function name")
 
@@ -368,7 +419,7 @@ def parse_event_header(line: str) -> tuple[str, list[str]]:
     name, args_text = header.split("(", 1)
     name = name.strip()
     args_text = args_text[:-1].strip()  # remove trailing )
-    params = [arg.strip() for arg in args_text.split(",") if arg.strip()] if args_text else []
+    params = split_top_level_commas(args_text) if args_text else []
     if not name:
         raise SyntaxError("Invalid event header: missing event name")
 
@@ -408,7 +459,7 @@ def remove_comments(lines: list[str]) -> list[str]:
                 # invariant holding forever.
                 if not in_block_comment:
                     result.append(char)
-                if char == in_string and (i == 0 or line[i - 1] != "\\"):
+                if char == in_string and not is_escaped_at(line, i):
                     in_string = None
                 i += 1
                 continue
@@ -451,7 +502,7 @@ def strip_comments(line: str) -> str:
         char = line[i]
         if in_string is not None:
             result.append(char)
-            if char == in_string and (i == 0 or line[i - 1] != "\\"):
+            if char == in_string and not is_escaped_at(line, i):
                 in_string = None
             i += 1
             continue

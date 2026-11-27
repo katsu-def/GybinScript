@@ -1,0 +1,195 @@
+-- #reserved, #public, #onready, #mutable, #inmutable and #async on enums and events, at script
+-- level and inside a class. Run from the repository root:   Gybin tests/Test_Modifiers.gbn
+
+@use fixtures/fix_private.gbn
+
+-- #onready: defined before the rest of the code runs, so it can be used above its own line
+var early_value: int = $Early.B
+var early_class_value: int = 0
+
+#onready enum Early = {A, B, C}
+#onready event early_event(n: int)
+
+var passed: int = 0
+var failed: int = 0
+
+func check(label: str, actual: any, expected: any) -> NULL
+	if $actual == $expected
+		$passed += 1
+	else
+		$failed += 1
+		$print("FAIL  " + $label)
+		$print("      expected: " + $str($expected))
+		$print("      actual:   " + $str($actual))
+	end
+end
+
+var heard: array = []
+
+func listener(n: int) -> NULL
+	$heard.append($n)
+end
+
+-- every tag, alone and combined, on both kinds ---------------------------------------------------
+
+#public enum E_public = {A}
+#mutable enum E_mutable = {A}
+#inmutable enum E_inmutable = {A}
+#async enum E_async = {A}
+#reserved #onready enum E_reserved_onready = {A}
+#onready #public #inmutable enum E_many = {A, B}
+#public event e_public(n: int)
+#mutable event e_mutable(n: int)
+#inmutable event e_inmutable(n: int)
+#async event e_async(n: int)
+#onready #reserved event e_reserved_onready(n: int)
+#public #mutable var v_mutable: int = 1
+#async #inmutable const C_async: int = 2
+
+func test_tags_are_accepted() -> NULL
+	$check("enum with each tag", [$E_public.A, $E_mutable.A, $E_inmutable.A, $E_async.A, $E_reserved_onready.A, $E_many.B], [0, 0, 0, 0, 0, 1])
+	$check("a tag-combined variable and constant", [$v_mutable, $C_async], [1, 2])
+	$heard = []
+	$e_public.connect($$listener)
+	$e_mutable.connect($$listener)
+	$e_inmutable.connect($$listener)
+	$e_async.connect($$listener)
+	$e_reserved_onready.connect($$listener)
+	$e_public.emit(1)
+	$e_mutable.emit(2)
+	$e_inmutable.emit(3)
+	$e_async.emit(4)
+	$e_reserved_onready.emit(5)
+	$check("every event works whatever its tags", $heard, [1, 2, 3, 4, 5])
+end
+
+-- #onready ---------------------------------------------------------------------------------------------------
+
+class Holder
+	var n: int = 0
+
+	func init() -> NULL
+		$self.n = $Mode.TWO + $Level.HIGH
+	end
+
+	#onready #public enum Mode = {ONE, TWO}
+	enum Level = {LOW, HIGH}
+end
+
+func test_onready() -> NULL
+	$check("a #onready enum used above its declaration", $early_value, 1)
+	$early_event.connect($$listener)
+	$heard = []
+	$early_event.emit(9)
+	$check("a #onready event", $heard, [9])
+	var h: Holder = $Holder()
+	$check("a #onready enum inside a class is ready for init()", $h.n, 2)
+end
+
+-- #reserved at script level: invisible to whoever imports the file -----------------------------------------------
+
+func test_reserved_in_a_script() -> NULL
+	$check("a public enum of the imported file", $Shared.Y, 1)
+	$check("a public const of the imported file", $OPEN_VALUE, 8)
+	$shared_event.emit(1)
+	try
+		$print($Hidden.A)
+		$check("a #reserved enum is not visible to the importer", true, false)
+	except $$NameError
+		$check("a #reserved enum is not visible to the importer", true, true)
+	end
+	try
+		$hidden_event.emit(1)
+		$check("a #reserved event is not visible to the importer", true, false)
+	except $$NameError
+		$check("a #reserved event is not visible to the importer", true, true)
+	end
+	try
+		$print($SECRET)
+		$check("(reference) a #reserved const is not visible either", true, false)
+	except $$NameError
+		$check("(reference) a #reserved const is not visible either", true, true)
+	end
+end
+
+-- #reserved inside a class: private to the class ----------------------------------------------------------------------------
+
+class Vault
+	#reserved enum Lock = {OPEN, SHUT}
+	#reserved event cracked(by: str)
+	enum Level = {LOW, HIGH}
+	event alarm(n: int)
+	var state: int = 0
+	var cracks: int = 0
+
+	func shut() -> NULL
+		$self.state = $Lock.SHUT
+		$cracked.emit("bare")
+		$self.cracked.emit("self")
+	end
+
+	func listen() -> NULL
+		$self.cracked.connect($$self.counted)
+	end
+
+	func counted(by: str) -> NULL
+		$self.cracks += 1
+	end
+
+	func read_lock() -> int
+		return $self.Lock.SHUT
+	end
+
+	func read_static() -> int
+		return $Vault.Lock.SHUT
+	end
+end
+
+class SafeBox extends Vault
+	func child_reads() -> int
+		return $Lock.SHUT + $self.Lock.OPEN
+	end
+end
+
+func test_reserved_in_a_class() -> NULL
+	var v: Vault = $Vault()
+	$v.listen()
+	$v.shut()
+	$check("a method uses its own #reserved enum and event", [$v.state, $v.cracks], [1, 2])
+	$check("... through $self", $v.read_lock(), 1)
+	$check("... and statically, from inside the class", $v.read_static(), 1)
+	$check("a public member of the same class is open", [$v.Level.HIGH, $Vault.Level.HIGH], [1, 1])
+	$check("a child class uses the parent's #reserved enum", $SafeBox().child_reads(), 1)
+
+	try
+		$print($v.Lock)
+		$check("#reserved enum through an instance", true, false)
+	except $$AttributeError -> e
+		$check("#reserved enum through an instance", $e.count("#reserved"), 1)
+	end
+	try
+		$print($v.cracked)
+		$check("#reserved event through an instance", true, false)
+	except $$AttributeError -> e
+		$check("#reserved event through an instance", $e.count("#reserved"), 1)
+	end
+	try
+		$print($Vault.Lock)
+		$check("#reserved enum through the class", true, false)
+	except $$AttributeError -> e
+		$check("#reserved enum through the class", $e.count("#reserved"), 1)
+	end
+end
+
+func init() -> NULL
+	$test_tags_are_accepted()
+	$test_onready()
+	$test_reserved_in_a_script()
+	$test_reserved_in_a_class()
+	$print(f"Modifier tests: {$passed} passed, {$failed} failed")
+	if $failed > 0
+		$exit()
+	end
+end
+
+run

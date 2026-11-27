@@ -1,0 +1,6 @@
+-- Fixture for Test_Engine_Fixes.gbn: a module that other modules import symbols from.
+const BASE_VALUE: int = 100
+
+func base_helper(x: int) -> int
+	return $x * 2
+end

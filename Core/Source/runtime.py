@@ -120,5 +120,12 @@ def get_resource_path(relative_path: str) -> Path:
     """
     if getattr(sys, "frozen", False):
         return Path(sys._MEIPASS) / relative_path
-        return Path(sys._MEIPASS) / relative_path
-    return Path(__file__).resolve().parent / relative_path
+    here = Path(__file__).resolve().parent
+    candidate = here / relative_path
+    if not candidate.exists() and here.name != "Core":
+        # Published tree: the sources are in Core/Source/ and the resources (stdutils.gbn) stay
+        # in Core/, one level up.
+        one_up = here.parent / relative_path
+        if one_up.exists():
+            return one_up
+    return candidate

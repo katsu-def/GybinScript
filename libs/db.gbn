@@ -38,8 +38,16 @@ class Database
 			return NULL
 		end
 		var payload: any = _read($raw)
-		$self.collections = $payload["collections"]
-		$self.next_ids = $payload["next_ids"]
+		-- refill the SAME dicts instead of rebinding the fields, so anything holding
+		-- db.collections / db.next_ids keeps seeing the live data after a reload
+		$self.collections.clear()
+		$self.next_ids.clear()
+		for key in $payload["collections"]
+			$self.collections[$key] = $payload["collections"][$key]
+		end
+		for key in $payload["next_ids"]
+			$self.next_ids[$key] = $payload["next_ids"][$key]
+		end
 	end
 
 	-- Returns a handle to the named collection, creating it (empty) on first use.
@@ -82,24 +90,39 @@ class Collection
 		$self.name = $name
 	end
 
+	-- A handle can outlive its collection (drop(), or a load() of a file without it). It then
+	-- behaves exactly like Database.collection() on first use: the collection is recreated
+	-- empty, instead of failing with a bare KeyError. Use exists() to detect that case.
 	func _records() -> array
+		if not ($self.name in $self.db.collections)
+			$self.db.collections[$self.name] = []
+			$self.db.next_ids[$self.name] = 1
+		end
 		return $self.db.collections[$self.name]
+	end
+
+	func exists() -> bool
+		return $self.name in $self.db.collections
 	end
 
 	-- Stores a COPY of `record` with an auto-assigned "_id" added, and returns that id.
 	-- `record` itself is left untouched (so re-inserting the same dict variable twice
 	-- produces two independent records, not one record aliased twice).
 	func insert(record: dict) -> int
+		-- _records() first: it recreates a dropped collection AND its id counter
+		var records: array = $self._records()
 		var new_id: int = $self.db.next_ids[$self.name]
 		var stored: dict = $record.duplicate()
 		$stored["_id"] = $new_id
-		$self._records().push_back($stored)
+		$records.push_back($stored)
 		$self.db.next_ids[$self.name] = $new_id + 1
 		return $new_id
 	end
 
+	-- A copy of the record list (the records inside are still the live dicts). Returning the
+	-- internal array would leave callers holding storage that clear()/load() can detach.
 	func all() -> array
-		return $self._records()
+		return $self._records().duplicate()
 	end
 
 	func count() -> int
@@ -109,7 +132,8 @@ class Collection
 	-- Every record where record[field] == value.
 	func find(field: str, value: any) -> array
 		var results: array = []
-		for record in $self._records()
+		var snapshot: array = $self._records().duplicate()
+		for record in $snapshot
 			if $field in $record and $record[$field] == $value
 				$results.push_back($record)
 			end
@@ -140,7 +164,10 @@ class Collection
 	--   var adults: array = $users.find_custom($$is_adult)
 	func find_custom(predicate: ptr[func]) -> array
 		var results: array = []
-		for record in $self._records()
+		-- iterate a snapshot: a predicate that inserts/removes records must not make the
+		-- loop skip or repeat elements
+		var snapshot: array = $self._records().duplicate()
+		for record in $snapshot
 			if $predicate.call($record)
 				$results.push_back($record)
 			end
@@ -182,6 +209,6 @@ class Collection
 	-- Removes every record in the collection (keeps the collection itself, and does
 	-- NOT reset the "_id" counter — new records keep getting fresh ids).
 	func clear() -> NULL
-		$self.db.collections[$self.name] = []
+		$self._records().clear()
 	end
 end

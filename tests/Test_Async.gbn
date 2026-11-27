@@ -1,0 +1,301 @@
+-- `#async`: functions, calls and blocks that run at the same time as the rest of the program,
+-- and `await`, which waits for a condition: inside async code it holds back only that thread,
+-- anywhere else it holds back the synchronous flow (while async threads keep running).
+-- Run from the repository root:   Gybin tests/Test_Async.gbn
+
+@use time
+
+var passed: int = 0
+var failed: int = 0
+
+func check(label: str, actual: any, expected: any) -> NULL
+	if $actual == $expected
+		$passed += 1
+	else
+		$failed += 1
+		$print("FAIL  " + $label)
+		$print("      expected: " + $str($expected))
+		$print("      actual:   " + $str($actual))
+	end
+end
+
+var log: array = []
+var go: bool = false
+var stop: bool = false
+event level_loaded(name: str)
+
+func say(text: str) -> NULL
+	$log.append($text)
+end
+
+func take_log() -> array
+	var copy: array = $log.copy()
+	$log = []
+	return $copy
+end
+
+-- 1. a call to an `#async func` returns at once; the body runs in its own thread ----------------
+
+#async func background(label: str) -> NULL
+	$_create_timer(0.05)
+	$say($label + ":done")
+end
+
+func test_basic() -> NULL
+	$take_log()
+	var result: any = $background("A")
+	$say("main:after-call")
+	$check("an async call evaluates to NULL", $result, NULL)
+	$check("the caller went on before the body finished", $take_log(), ["main:after-call"])
+	await $log.size() == 1
+	$check("the body finished on its own", $take_log(), ["A:done"])
+end
+
+-- 2. really at the same time: two loops in threads and the main flow, all making progress ----------
+
+var a: int = 0
+var b: int = 0
+var m: int = 0
+
+#async func count_a() -> NULL
+	while not $stop
+		$a += 1
+	end
+end
+
+#async func count_b() -> NULL
+	while not $stop
+		$b += 1
+	end
+end
+
+func test_parallel() -> NULL
+	$stop = false
+	$count_a()
+	$count_b()
+	var started: int = $_milliseconds()
+	while $_milliseconds() - $started < 120
+		$m += 1
+	end
+	$stop = true
+	$check("an async loop does not stop the others", [$a > 100, $b > 100, $m > 100], [true, true, true])
+
+	-- a pause in the main flow is not delayed by a thread that spins
+	$stop = false
+	$count_a()
+	var s0: int = $_milliseconds()
+	$_create_timer(0.1)
+	$check("a pause elapses on time while another thread spins", $_milliseconds() - s0 < 400, true)
+	$stop = true
+end
+
+-- 3. await inside async code: only that thread waits ---------------------------------------------------
+
+#async func waits_for_go(label: str) -> NULL
+	$say($label + ":waiting")
+	await $go
+	$say($label + ":released")
+end
+
+func test_await_in_async() -> NULL
+	$go = false
+	$take_log()
+	$waits_for_go("W1")
+	$waits_for_go("W2")
+	$_create_timer(0.05)
+	$say("main:free-meanwhile")
+	$check("main kept running while both threads waited", $take_log(), ["W1:waiting", "W2:waiting", "main:free-meanwhile"])
+	$go = true
+	await $log.size() == 2
+	-- (threads that wait on the same condition each poll it on their own: no order is promised)
+	var released: array = $take_log()
+	$released.sort()
+	$check("both were released once the condition held", $released, ["W1:released", "W2:released"])
+	$go = false
+end
+
+-- 4. await in code that is NOT async holds back the synchronous flow, not the async threads -------
+
+#async func sets_go_later() -> NULL
+	$_create_timer(0.08)
+	$say("async:setting-go")
+	$go = true
+end
+
+func blocking_helper() -> NULL
+	$say("helper:waiting")
+	await $go
+	$say("helper:released")
+end
+
+func test_await_in_sync() -> NULL
+	$go = false
+	$take_log()
+	$sets_go_later()
+	$blocking_helper()
+	$say("main:after-helper")
+	$check("the helper blocked its caller until the async thread set the flag",
+		$take_log(), ["helper:waiting", "async:setting-go", "helper:released", "main:after-helper"])
+	$go = false
+end
+
+-- 5. `#async` in front of a call or a statement ---------------------------------------------------------------
+
+func plain(label: str) -> NULL
+	$_create_timer(0.03)
+	$say($label)
+end
+
+func test_async_statement() -> NULL
+	$take_log()
+	#async $plain("from-async-call")
+	$say("main:right-after")
+	$check("the call started a thread and main went on", $take_log(), ["main:right-after"])
+	await $log.size() == 1
+	$check("an ordinary function ran in the thread", $take_log(), ["from-async-call"])
+
+	var value: int = 0
+	#async $value = 5 + 5
+	await $value == 10
+	$check("an async assignment", $value, 10)
+end
+
+-- 6. `#async` in front of a block -----------------------------------------------------------------------------------
+
+func test_async_blocks() -> NULL
+	$take_log()
+	var total: int = 0
+	var ticks: int = 0
+	var running: bool = true
+	#async while $running
+		$ticks += 1
+		$_create_timer(0.01)
+	end
+	#async for item in [1, 2, 3, 4]
+		$total += $item
+	end
+	#async if true
+		$say("async-if")
+	end
+	#async try
+		$say("async-try")
+	catch
+		$say("never")
+	end
+	await $total == 10
+	$check("an async for", $total, 10)
+	await $ticks >= 3
+	$running = false
+	$check("an async while keeps going next to the main flow", $ticks >= 3, true)
+	$check("async if / try", $take_log(), ["async-if", "async-try"])
+end
+
+-- 7. the tag does nothing on variables, constants, enums, events and classes ------------------------------------
+
+#async var plain_var: int = 5
+#async const PLAIN_CONST: int = 6
+#async enum Mode = {ONE, TWO}
+#async event something(n: int)
+#async class Thing
+	var x: int = 1
+end
+
+func test_async_noop() -> NULL
+	$check("#async var", $plain_var, 5)
+	$check("#async const", $PLAIN_CONST, 6)
+	$check("#async enum", $Mode.TWO, 1)
+	$check("#async class", $Thing().x, 1)
+	var seen: int = 0
+	$something.emit(1)
+	$check("#async event", true, true)
+end
+
+-- 8. methods and event handlers ----------------------------------------------------------------------------------------
+
+class Worker
+	var hits: int = 0
+
+	#async func work(n: int) -> NULL
+		var i: int = 0
+		while $i < $n
+			$i += 1
+		end
+		$self.hits += $n
+	end
+end
+
+event ping(n: int)
+var heard: int = 0
+
+#async func on_ping(n: int) -> NULL
+	$_create_timer(0.03)
+	$heard += $n
+end
+
+func test_methods_and_events() -> NULL
+	var w: Worker = $Worker()
+	$w.work(2000)
+	$w.work(500)
+	await $w.hits == 2500
+	$check("async methods", $w.hits, 2500)
+
+	$heard = 0
+	$ping.connect($$on_ping)
+	$ping.emit(3)
+	$ping.emit(4)
+	$check("emit returned before the async handlers finished", $heard, 0)
+	await $heard == 7
+	$check("each handler ran in its own thread", $heard, 7)
+	$ping.disconnect($$on_ping)
+end
+
+-- 9. nesting, typed returns, events as conditions -----------------------------------------------------------------------
+
+#async func inner() -> NULL
+	$_create_timer(0.02)
+	$say("inner")
+end
+
+#async func outer() -> int
+	$inner()
+	$say("outer-end")
+	return 1
+end
+
+#async func on_level() -> NULL
+	await $level_loaded
+	$say("level ready")
+end
+
+func test_nesting_and_events() -> NULL
+	$take_log()
+	var r: any = $outer()
+	$check("a typed async function returns NULL to its caller", $r, NULL)
+	await $log.size() == 2
+	$check("an async function can start another", $take_log(), ["outer-end", "inner"])
+
+	$on_level()
+	$_create_timer(0.03)
+	$check("still waiting for the event", $log.size(), 0)
+	$level_loaded.emit("forest")
+	await $log.size() == 1
+	$check("an event works as a condition for await", $take_log(), ["level ready"])
+end
+
+func init() -> NULL
+	$test_basic()
+	$test_parallel()
+	$test_await_in_async()
+	$test_await_in_sync()
+	$test_async_statement()
+	$test_async_blocks()
+	$test_async_noop()
+	$test_methods_and_events()
+	$test_nesting_and_events()
+	$print(f"Async tests: {$passed} passed, {$failed} failed")
+	if $failed > 0
+		$exit()
+	end
+end
+
+run

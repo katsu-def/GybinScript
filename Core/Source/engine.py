@@ -33,7 +33,9 @@ import os
 import re
 import struct
 import sys
+import threading
 import time
+from collections import deque
 import importlib.util
 import types
 from dataclasses import dataclass, field
@@ -41,6 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from Core.compiler import compile_to_executable
+from Core.foreign import NATIVE_EXTENSIONS, load_foreign_module, set_blocking_runner
 from Core.native_io import BUILTIN_FUNCTIONS, read_file, read_lines
 from Core.runtime import (
     EXTFILE,
@@ -67,6 +70,7 @@ from Core.source_tools import (
     remove_comments,
     replace_pointer_syntax,
     split_call_arguments,
+    is_escaped_at,
     strip_comments,
 )
 
@@ -1125,7 +1129,7 @@ def _display_repr(value: Value, _seen: frozenset = frozenset()) -> str:
         parts = [
             f"{field_name}={_display_repr(field_value, _seen)}"
             for field_name, field_value in fields.items()
-            if not isinstance(field_value, FunctionDefinition)  # skip methods
+            if not isinstance(field_value, (FunctionDefinition, EnumDefinition, EventDefinition))  # skip methods and enum/event members
         ]
         return f"{class_name}({', '.join(parts)})"
     if isinstance(value, list):
@@ -1196,6 +1200,7 @@ SHOW_RETURNS: bool = False
 TRACE: bool = False
 WARNINGS: bool = False
 NO_CACHE: bool = False  # --nch CLI flag: disables #onready func memoization and preload() caching.
+NO_STDUTILS: bool = False  # --nstdu CLI flag: stdutils.gbn is not imported automatically (permanent in compiled programs).
 LOADED_MODULES: set[str] = set()
 EXPRESSION_AST_CACHE: dict[str, ast.expr] = {}
 # Separate cache keyed by the RAW (pre-transform) expression string, so a loop
@@ -1296,7 +1301,40 @@ def _bind_self_scope(instance: dict, memory_manager: MemoryManager) -> "MemoryMa
     """
     scope = MemoryManager(parent=memory_manager)
     scope.allocate("self", "any", instance)
+    scoped_members = instance.get("__scoped__")
+    if scoped_members:
+        for member_name, member in scoped_members.items():
+            scope.allocate(member_name, "any", member)
     return scope
+
+
+class BoundMethod:
+    """A class method bound to one instance — what `$obj.method` evaluates to.
+
+    Used to be an anonymous `lambda *args`, which had two consequences: it could not take
+    keyword arguments (so a `?name` parameter was unreachable on any method call), and a
+    pointer to it (`$$self.method`) could not be recognised as a function (Pointer._kind()
+    only knew FunctionDefinition), so `ptr[func]`, `.is_callable` and `event.connect()`
+    all rejected it. A real class fixes both: it forwards positional AND keyword arguments,
+    and Pointer._kind() can say "function" for it.
+    """
+
+    __slots__ = ("function", "instance", "memory", "directory")
+
+    def __init__(self, function: "FunctionDefinition", instance: dict, memory: "MemoryManager", directory: Path) -> None:
+        self.function = function
+        self.instance = instance
+        self.memory = function.home_memory if function.home_memory is not None else memory
+        self.directory = directory
+
+    def __call__(self, *args: Value, **kwargs: Value) -> Value:
+        return self.function.call(
+            list(args), _bind_self_scope(self.instance, self.memory), self.directory,
+            source_path=self.function.source_path, bound_self=self.instance, kwargs=kwargs or None,
+        )
+
+    def __repr__(self) -> str:
+        return f"<bound method {self.function.name}>"
 
 
 def _resolve_annotation_for_value(annotation_raw: str, memory_manager: MemoryManager) -> tuple[str, int | None, str | None]:
@@ -1375,6 +1413,177 @@ def _parse_rest_param_name(name_part: str) -> tuple[str, int | None]:
     return name, max_size
 
 
+# ---------------------------------------------------------------------------------------
+# `#async`: code that runs at the same time as the rest of the program
+#
+# `#async func f()`, `#async $f()`, `#async $input(...)` and `#async while ... end` run in
+# threads of their own. Python threads would let two of them touch the interpreter's internals
+# (scopes, caches, containers) at the very same moment, so there is ONE "interpreter lock":
+# whoever holds it runs GybinScript code, everybody else waits in line.
+#
+#   * A thread that has held it for a time slice (2 ms) hands it to the next in line BETWEEN TWO
+#     STATEMENTS (see process_source_lines) — never in the middle of one. To the program that
+#     is simultaneous execution: a loop in one thread no longer stops another, and a thread
+#     that never yields (a very long single native call) is the only way to hold the others up.
+#   * Anything that BLOCKS — a pause, a request, reading the keyboard, an `await` — gives the
+#     lock away while it waits (_blocking_call), so waiting never costs the others any time.
+#     A native function opts in with `my_function.gbn_blocking = True`.
+#   * Hand-over is first-come-first-served, so threads that are ready take turns evenly.
+#
+# Until the first async thread starts nothing of this exists: _THREADED is False and a
+# statement costs one boolean check more.
+# ---------------------------------------------------------------------------------------
+
+_THREADED: bool = False
+_TIME_SLICE: float = 0.002
+_slice_started: float = 0.0
+_ASYNC_THREADS: list[threading.Thread] = []
+_ASYNC_FAILED: bool = False
+_THREAD_STACK_SET: bool = False
+
+
+class _InterpreterLock:
+    """First-come-first-served hand-off lock. `acquire()` queues the calling thread until
+    the lock is handed to it; `release()` hands it to the next in line (or frees it);
+    `yield_turn()` lets the next in line run and queues the caller behind it."""
+
+    def __init__(self) -> None:
+        self._mutex = threading.Lock()
+        self._owner: int | None = None
+        self._queue: deque[tuple[int, threading.Lock]] = deque()
+
+    def adopt(self) -> None:
+        """The calling thread already runs GBN code: record it as the owner."""
+        with self._mutex:
+            self._owner = threading.get_ident()
+
+    def acquire(self) -> None:
+        gate: threading.Lock | None = None
+        with self._mutex:
+            if self._owner is None:
+                self._owner = threading.get_ident()
+            else:
+                gate = threading.Lock()
+                gate.acquire()
+                self._queue.append((threading.get_ident(), gate))
+        if gate is not None:
+            gate.acquire()  # released by whoever hands the lock over (it also sets _owner)
+
+    def release(self) -> None:
+        with self._mutex:
+            if self._queue:
+                next_owner, next_gate = self._queue.popleft()
+                self._owner = next_owner
+                next_gate.release()
+            else:
+                self._owner = None
+
+    def yield_turn(self) -> None:
+        gate: threading.Lock | None = None
+        with self._mutex:
+            if self._queue:
+                gate = threading.Lock()
+                gate.acquire()
+                next_owner, next_gate = self._queue.popleft()
+                self._queue.append((threading.get_ident(), gate))
+                self._owner = next_owner
+                next_gate.release()
+        if gate is not None:
+            gate.acquire()
+
+
+_INTERPRETER_LOCK = _InterpreterLock()
+
+
+def _ensure_threaded() -> None:
+    """Called when the first async thread is about to start: from now on the calling thread
+    (the one running the program) holds the interpreter lock like everybody else will."""
+    global _THREADED, _slice_started
+    if not _THREADED:
+        _INTERPRETER_LOCK.adopt()
+        _slice_started = time.perf_counter()
+        _THREADED = True
+
+
+def _thread_boundary() -> None:
+    """Between two statements, in threaded mode: pass the turn on once the time slice is up."""
+    global _slice_started
+    if time.perf_counter() - _slice_started >= _TIME_SLICE:
+        _INTERPRETER_LOCK.yield_turn()
+        _slice_started = time.perf_counter()
+
+
+def _blocking_call(function: Any, *args: Value, **kwargs: Value) -> Value:
+    """Runs a call that waits for something outside the program (a sleep, a network request,
+    the keyboard) WITHOUT holding the interpreter lock, so other threads keep running."""
+    global _slice_started
+    if not _THREADED:
+        return function(*args, **kwargs)
+    _INTERPRETER_LOCK.release()
+    try:
+        return function(*args, **kwargs)
+    finally:
+        _INTERPRETER_LOCK.acquire()
+        _slice_started = time.perf_counter()
+
+
+set_blocking_runner(_blocking_call)  # compiled C functions and shell subprocesses run outside the lock
+
+
+def spawn_async(run: Any, name: str) -> None:
+    """Starts `run()` in a new thread and returns at once; the thread takes its first turn when
+    the lock reaches it. An error that nothing catches is reported on stderr and makes the
+    program end with status 1, but does not stop the other threads."""
+    global _THREAD_STACK_SET, _slice_started
+    _ensure_threaded()
+
+    def _thread_main() -> None:
+        global _ASYNC_FAILED, _slice_started
+        _INTERPRETER_LOCK.acquire()
+        _slice_started = time.perf_counter()
+        try:
+            run()
+        except BaseException as exc:  # noqa: BLE001 — nothing may escape a thread silently
+            _ASYNC_FAILED = True
+            try:
+                print(f"{format_error_display(exc)}", file=sys.stderr)
+                sys.stderr.flush()
+            except Exception:
+                pass
+        finally:
+            _INTERPRETER_LOCK.release()
+
+    if not _THREAD_STACK_SET:
+        # Deeply nested GBN calls need a big C stack; a thread's default can be far smaller than
+        # the main thread's (e.g. 512 KB on macOS).
+        try:
+            threading.stack_size(32 * 1024 * 1024)
+        except (ValueError, RuntimeError):
+            pass
+        _THREAD_STACK_SET = True
+    thread = threading.Thread(target=_thread_main, name=f"gbn-async-{name}", daemon=True)
+    _ASYNC_THREADS[:] = [existing for existing in _ASYNC_THREADS if existing.is_alive()]
+    _ASYNC_THREADS.append(thread)
+    thread.start()
+
+
+def wait_for_async_threads() -> None:
+    """For the end of the main flow: the program stays alive while async code still runs (an
+    async loop that never ends keeps it running until it is stopped, as any background thread
+    would; `exit()` ends everything at once)."""
+    while _THREADED:
+        alive = [thread for thread in _ASYNC_THREADS if thread.is_alive()]
+        if not alive:
+            return
+        _blocking_call(alive[0].join, 0.05)
+
+
+def async_failed() -> bool:
+    """True if an async function or block ended with an error nobody caught."""
+    return _ASYNC_FAILED
+
+
+
 @dataclass
 class FunctionDefinition:
     name: str
@@ -1394,6 +1603,11 @@ class FunctionDefinition:
     # arguments given (see _onready_cache_key below). Skipped entirely when NO_CACHE is set
     # (the --nch CLI flag), so a script can always get a fresh, uncached run for debugging.
     _cache: dict = field(default_factory=dict, repr=False, compare=False)
+    # Only set for a method a class INHERITED from a parent that lives in another scope (another
+    # module): the scope its `self` binding must chain onto, so the method keeps resolving names
+    # through the parent's own file (ClassDefinition.instantiate() sets it).
+    home_memory: "MemoryManager | None" = field(default=None, repr=False, compare=False)
+    is_async: bool = False  # `#async func`: every call runs in its own thread and returns at once
 
     def __post_init__(self) -> None:
         # Structural rules for `!` (rest) parameters — checked once here (definition
@@ -1521,7 +1735,14 @@ class FunctionDefinition:
                 param_name, rest_max_size = _parse_rest_param_name(name_part)
                 p_element_type = None
                 if elem_type_raw != "any":
-                    _, _, p_element_type = parse_annotation(f"array[{elem_type_raw}]")
+                    if re.match(r"array\s*\[", elem_type_raw):
+                        # `!rest[4]: array[int, str]` — the annotation already spells out the
+                        # rest array itself (several element types separated by commas). An
+                        # array OF arrays was never a valid rest element type, so this form
+                        # can't clash with anything that used to work.
+                        _, _, p_element_type = parse_annotation(elem_type_raw)
+                    else:
+                        _, _, p_element_type = parse_annotation(f"array[{elem_type_raw}]")
 
                 if is_named:
                     # `?!name`: only what's explicitly passed as `$name=[...]` at the call
@@ -1589,94 +1810,122 @@ class FunctionDefinition:
                 # `$param is NULL` and later assignments still respect the annotation.
                 local_memory.allocate(param_name, p_base, None, max_size=p_max_size, element_type=p_element_type)
 
-        had_return_signal = False
-        ret_val: Value = None
-        try:
-            process_source_lines(self.body, local_memory, current_dir, trace=False, source_path=source_path,
-                                  line_offset=self.defined_line or 0)
-        except ReturnSignal as return_signal:
-            had_return_signal = True
-            ret_val = return_signal.value
+        def _run_body() -> Value:
+            # Everything that happens once the arguments are bound: the body itself, then the
+            # return-value validation, the unused-local warnings and the #onready cache. Kept in
+            # one closure so it can run either right here or, for a function that awaits, as a
+            # cooperative task (see the "`await` inside a function" block comment above).
+            had_return_signal = False
+            ret_val: Value = None
+            try:
+                process_source_lines(self.body, local_memory, current_dir, trace=False, source_path=source_path,
+                                      line_offset=self.defined_line or 0)
+            except ReturnSignal as return_signal:
+                had_return_signal = True
+                ret_val = return_signal.value
 
-        # Validate the return value (explicit `return X` or implicit None when the function
-        # falls through without a return) against the declared return_type. Supports
-        # array[T][N], str[N], dict[V][N], class names, multi-type, and "any"/"NULL".
-        if self.return_type_raw not in ("any", "NULL"):
-            if ret_val is None:
-                if not had_return_signal:
-                    raise TypeError(
-                        f"Function '{self.name}': declared return type '{self.return_type_raw}', "
-                        f"but the function ended without a 'return' statement"
-                    )
-                # Explicit `return` with no value (or `return NULL`) is allowed even when a
-                # type is declared, mirroring how other None-valued assignments are treated.
-            else:
-                if self.return_type == "ptr":
-                    if not isinstance(ret_val, Pointer):
+            # Validate the return value (explicit `return X` or implicit None when the function
+            # falls through without a return) against the declared return_type. Supports
+            # array[T][N], str[N], dict[V][N], class names, multi-type, and "any"/"NULL".
+            if self.return_type_raw not in ("any", "NULL"):
+                if ret_val is None:
+                    if not had_return_signal:
                         raise TypeError(
-                            f"Function '{self.name}': return type declared as 'ptr', "
-                            f"but got {type(ret_val).__name__} (use $$target to return a reference)"
+                            f"Function '{self.name}': declared return type '{self.return_type_raw}', "
+                            f"but the function ended without a 'return' statement"
                         )
-                elif self.return_type in TYPE_MAP or "," in self.return_type:
-                    expected_types = [TYPE_MAP[t.strip()] for t in self.return_type.split(",") if t.strip() in TYPE_MAP]
-                    if "," in self.return_type and any(t.strip() == "ptr" for t in self.return_type.split(",")) and isinstance(ret_val, Pointer):
-                        pass
-                    elif expected_types and not any(isinstance(ret_val, t) for t in expected_types):
-                        raise TypeError(
-                            f"Function '{self.name}': return type declared as '{self.return_type_raw}', "
-                            f"but got {type(ret_val).__name__}"
-                        )
-                    if self.return_max_size is not None:
-                        local_memory._validate_size(self.return_type, ret_val, self.return_max_size)
-                    if self.return_element_type is not None:
-                        local_memory._validate_element_type_spec(self.return_element_type)
-                        local_memory._validate_element_types(self.return_type, ret_val, self.return_element_type)
+                    # Explicit `return` with no value (or `return NULL`) is allowed even when a
+                    # type is declared, mirroring how other None-valued assignments are treated.
                 else:
-                    # Class-name or enum-name (or otherwise non-primitive) return annotation:
-                    # the class/enum must actually exist, and ret_val must satisfy it.
-                    if (
-                        local_memory._lookup_class_definition(self.return_type) is None
-                        and local_memory._lookup_enum_definition(self.return_type) is None
-                    ):
-                        raise TypeError(
-                            f"Function '{self.name}': return type '{self.return_type_raw}' is not a "
-                            f"known type, class, or enum"
+                    if self.return_type == "ptr":
+                        if not isinstance(ret_val, Pointer):
+                            raise TypeError(
+                                f"Function '{self.name}': return type declared as 'ptr', "
+                                f"but got {type(ret_val).__name__} (use $$target to return a reference)"
+                            )
+                    elif self.return_type in TYPE_MAP or "," in self.return_type:
+                        expected_types = [TYPE_MAP[t.strip()] for t in self.return_type.split(",") if t.strip() in TYPE_MAP]
+                        if "," in self.return_type and any(t.strip() == "ptr" for t in self.return_type.split(",")) and isinstance(ret_val, Pointer):
+                            pass
+                        elif expected_types and not any(isinstance(ret_val, t) for t in expected_types):
+                            raise TypeError(
+                                f"Function '{self.name}': return type declared as '{self.return_type_raw}', "
+                                f"but got {type(ret_val).__name__}"
+                            )
+                        if self.return_max_size is not None:
+                            local_memory._validate_size(self.return_type, ret_val, self.return_max_size)
+                        if self.return_element_type is not None:
+                            local_memory._validate_element_type_spec(self.return_element_type)
+                            local_memory._validate_element_types(self.return_type, ret_val, self.return_element_type)
+                    else:
+                        # Class-name or enum-name (or otherwise non-primitive) return annotation:
+                        # the class/enum must actually exist, and ret_val must satisfy it.
+                        if (
+                            local_memory._lookup_class_definition(self.return_type) is None
+                            and local_memory._lookup_enum_definition(self.return_type) is None
+                        ):
+                            raise TypeError(
+                                f"Function '{self.name}': return type '{self.return_type_raw}' is not a "
+                                f"known type, class, or enum"
+                            )
+                        _validate_class_annotation(
+                            self.return_type, ret_val, local_memory,
+                            context=f"Function '{self.name}': return value"
                         )
-                    _validate_class_annotation(
-                        self.return_type, ret_val, local_memory,
-                        context=f"Function '{self.name}': return value"
-                    )
 
-        # Unused local variable warnings — this used to sit AFTER an unconditional
-        # `return ret_val` a few lines above (making it, and the release call that
-        # followed it, permanently unreachable dead code: every function call fell
-        # through the return before either one ever ran). Moved here so this actually
-        # fires, mirroring the equivalent check emit_post_execution_warnings() already
-        # does at global scope.
-        #
-        # The other half of that dead code — releasing local variables from memory at
-        # the end of the call — is deliberately NOT restored here: local_memory itself
-        # already gets garbage-collected once nothing references it anymore (the normal
-        # case), and a script that returns a pointer into its own locals (`return
-        # $$local_var`, a getter/closure-style pattern) currently keeps working because
-        # nothing ever explicitly invalidates that slot. Actually running the release
-        # would make that pattern dangling on every call — a real behavior change this
-        # fix intentionally avoids without your go-ahead either way.
-        if WARNINGS:
-            for slot_name, slot in local_memory._slots.items():
-                if slot_name.startswith("_"):
-                    continue  # Convention: _ prefix = intentionally unused
-                if slot_name == "self":
-                    continue  # 'self' is always implicit in class methods; never warn about it
-                if not slot.accessed and not isinstance(slot.value, (FunctionDefinition, ClassDefinition)):
-                    print_warning(
-                        f"Local variable '{slot_name}' in function '{self.name}' is never read",
-                        line=slot.defined_line,
-                    )
+            # Unused local variable warnings — this used to sit AFTER an unconditional
+            # `return ret_val` a few lines above (making it, and the release call that
+            # followed it, permanently unreachable dead code: every function call fell
+            # through the return before either one ever ran). Moved here so this actually
+            # fires, mirroring the equivalent check emit_post_execution_warnings() already
+            # does at global scope.
+            #
+            # The other half of that dead code — releasing local variables from memory at
+            # the end of the call — is deliberately NOT restored here: local_memory itself
+            # already gets garbage-collected once nothing references it anymore (the normal
+            # case), and a script that returns a pointer into its own locals (`return
+            # $$local_var`, a getter/closure-style pattern) currently keeps working because
+            # nothing ever explicitly invalidates that slot. Actually running the release
+            # would make that pattern dangling on every call — a real behavior change this
+            # fix intentionally avoids without your go-ahead either way.
+            if WARNINGS:
+                for slot_name, slot in local_memory._slots.items():
+                    if slot_name.startswith("_"):
+                        continue  # Convention: _ prefix = intentionally unused
+                    if slot_name == "self":
+                        continue  # 'self' is always implicit in class methods; never warn about it
+                    if not slot.accessed and not isinstance(slot.value, (FunctionDefinition, ClassDefinition)):
+                        print_warning(
+                            f"Local variable '{slot_name}' in function '{self.name}' is never read",
+                            line=slot.defined_line,
+                        )
 
-        if onready_cache_key is not None:
-            self._cache[onready_cache_key] = ret_val
-        return ret_val
+            if onready_cache_key is not None:
+                self._cache[onready_cache_key] = ret_val
+            return ret_val
+
+        # `#async func`: the arguments are bound (above, in the caller's thread), then the body
+        # runs in a thread of its own and the call returns NULL at once. Its return value, and
+        # the validation of it, happen inside that thread; nothing is left to hand it to.
+        if self.is_async:
+            spawn_async(_run_body, self.name)
+            return None
+        return _run_body()
+
+
+def _register_class_level_definitions(body: list[str], scratch: "MemoryManager", source_path: Path | None) -> None:
+    """Walks a class body's top-level statements and registers only its `func` / `class` / `enum` /
+    `event` definitions into `scratch` (so the lines of a `func` block are skipped as a unit and an
+    `enum` inside a method is never mistaken for a class member). Variable initializers and every
+    other statement are skipped, never executed. Single-line `enum` / `event` statements only."""
+    index = 0
+    while index < len(body):
+        line = body[index].strip()
+        if not line or should_skip_line(line):
+            index += 1
+            continue
+        next_index = execute_definition_statement(line, body, index, scratch, source_path=source_path)
+        index = next_index if next_index is not None else index + 1
 
 
 @dataclass
@@ -1692,6 +1941,58 @@ class ClassDefinition:
     defining_memory: "MemoryManager | None" = None  # Scope where the class was defined; used to
                                                        # tell apart internal vs external access for
                                                        # #reserved classes (e.g. via @from ... @as).
+    _static_memory: "MemoryManager | None" = field(default=None, repr=False, compare=False)
+
+    def _caller_is_inside(self, caller_memory: "MemoryManager | None") -> bool:
+        """True when the code asking is a method of this class (or of a child of it): its scope
+        has `self` bound to an instance whose class lineage includes this class."""
+        if caller_memory is None or not caller_memory.has("self"):
+            return False
+        instance = caller_memory.get("self")
+        return isinstance(instance, dict) and self.name in instance.get("__lineage__", ())
+
+    def static_member(self, attr: str, caller_memory: "MemoryManager | None" = None) -> Value:
+        """`$Class.Name` — what can be read from the class itself, without an instance.
+
+        Only enums declared in the class body (or inherited from a parent class) qualify: they
+        are constants. Everything else belongs to an instance — fields hold per-instance data
+        and an event keeps its own list of handlers per instance, so `$Door.opened` has no
+        single meaning. The scan only registers `func` / `class` / `enum` / `event` headers
+        (never runs a `var` initializer), so reading an enum has no side effects.
+        """
+        if self._static_memory is None:
+            scratch = MemoryManager(parent=self.defining_memory) if self.defining_memory is not None else MemoryManager()
+            chain: list[ClassDefinition] = []
+            current: ClassDefinition | None = self
+            while current is not None and all(current is not seen for seen in chain):
+                chain.append(current)
+                parent_def = None
+                if current.parent_class and scratch.has(current.parent_class):
+                    candidate = scratch.get(current.parent_class)
+                    parent_def = candidate if isinstance(candidate, ClassDefinition) else None
+                current = parent_def
+            for class_def in reversed(chain):
+                _register_class_level_definitions(class_def.body, scratch, class_def.source_path)
+            self._static_memory = scratch
+        slot = self._static_memory._slots.get(attr)
+        if slot is not None and isinstance(slot.value, (EnumDefinition, EventDefinition)):
+            # Same privacy rules as for an instance's members: a #reserved member answers only to
+            # the class's own methods, and a #reserved class shows nothing outside its own file.
+            if slot.is_reserved and not self._caller_is_inside(caller_memory):
+                raise AttributeError(f"'{self.name}.{attr}' is declared #reserved: only the class's own methods can use it")
+            if self.is_reserved and caller_memory is not None and not self._is_internal_caller(caller_memory) and not self._caller_is_inside(caller_memory):
+                raise AttributeError(f"'{self.name}.{attr}' is private: the class is declared #reserved")
+        if slot is not None and isinstance(slot.value, EnumDefinition):
+            return slot.value
+        if slot is not None and isinstance(slot.value, EventDefinition):
+            raise AttributeError(
+                f"'{self.name}.{attr}' is an event: every instance has its own, so use an instance "
+                f"(`$obj.{attr}`) instead of the class"
+            )
+        raise AttributeError(
+            f"Class '{self.name}' has no static member '{attr}' (only enums can be read from the class itself; "
+            f"fields and methods need an instance)"
+        )
 
     def _is_internal_caller(self, caller_memory: "MemoryManager") -> bool:
         """True if caller_memory is the same scope the class was defined in, or a descendant
@@ -1715,7 +2016,7 @@ class ClassDefinition:
             "__body__": self.body,
             "__fields__": {},
             "__parent__": self.parent_class,
-            "__memory__": parent_memory,   # stored for bound-method calls
+            "__memory__": parent_memory,   # stored for bound-method calls (refined below)
             "__dir__": current_dir,
             "__defining_memory__": self.defining_memory,  # scope the class was defined in
         }
@@ -1741,15 +2042,37 @@ class ClassDefinition:
         # file first, regardless of which scope instantiates it.
         if self.defining_memory is not None and not _memory_descends_from(parent_memory, self.defining_memory):
             class_memory_parent = MemoryManager(parent=self.defining_memory)
+        # The SAME scope has to serve every later bound-method call (`$obj.method()`), not just
+        # init() and the body processing above: a method runs in a scope with `self` bound on
+        # top of `instance["__memory__"]`, and FunctionDefinition.call() deliberately skips its
+        # own defining-scope fallback for implicit-`self` methods (the fallback would drop that
+        # `self` binding). So when the class was instantiated from a scope that is NOT inside
+        # the one it was defined in (a class pulled in with `@from m @use $$Cls` or a plain
+        # `@use`), methods used to resolve every global through the CALLER's scope — missing
+        # whatever the class's own module imported or defined (NameError), and, for a global
+        # that a module function and a class method both write, reading a different copy than
+        # the function does. Chaining `self` onto the defining scope makes methods resolve
+        # names exactly like the module's plain functions already do.
+        instance["__memory__"] = class_memory_parent
         class_memory = MemoryManager(parent=class_memory_parent)
         class_memory.allocate("self", "any", instance)
 
-        # Si hay clase padre, primero procesar su body
-        if self.parent_class and parent_memory.has(self.parent_class):
-            parent_def = parent_memory.get(self.parent_class)
+        # Si hay clase padre, primero procesar su body. The parent is looked up from the
+        # class's OWN scope first (the file it was written in) and only then from the caller's:
+        # with a class pulled in selectively (`@from m @use $$Child`) the caller never received
+        # the parent, and the old caller-only lookup silently skipped the parent's body.
+        if self.parent_class:
+            parent_scope = class_memory if class_memory.has(self.parent_class) else parent_memory
+            parent_def = parent_scope.get(self.parent_class) if parent_scope.has(self.parent_class) else None
             if isinstance(parent_def, ClassDefinition):
                 process_source_lines(parent_def.body, class_memory, current_dir, trace=False, source_path=source_path,
                                      line_offset=parent_def.defined_line or 0)
+                # Methods defined by the parent's body belong to the parent's file: when that is
+                # another scope, they must resolve names through it, not through the child's.
+                if parent_def.defining_memory is not None and not _memory_descends_from(class_memory_parent, parent_def.defining_memory):
+                    for inherited_slot in class_memory._slots.values():
+                        if isinstance(inherited_slot.value, FunctionDefinition):
+                            inherited_slot.value.home_memory = parent_def.defining_memory
 
         process_source_lines(self.body, class_memory, current_dir, trace=False, source_path=source_path,
                              line_offset=self.defined_line or 0)
@@ -1766,15 +2089,33 @@ class ClassDefinition:
         instance["__reserved__"] = set()
         instance["__class_reserved__"] = set()
         instance["__reserved_fields__"] = {}
+        # this class and its ancestors, by name (ClassDefinition._caller_is_inside() uses it)
+        lineage = [self.name]
+        ancestor = self
+        while ancestor.parent_class and parent_memory.has(ancestor.parent_class):
+            ancestor_def = parent_memory.get(ancestor.parent_class)
+            if not isinstance(ancestor_def, ClassDefinition) or ancestor_def.name in lineage:
+                break
+            lineage.append(ancestor_def.name)
+            ancestor = ancestor_def
+        instance["__lineage__"] = tuple(lineage)
+        # enums / events declared INSIDE the class body, by name: _bind_self_scope() puts them in
+        # every method's scope, so a method can write `$State.OPEN` / `$opened.emit(...)` bare.
+        instance["__scoped__"] = {}
         for slot_name, slot in list(class_memory._slots.items()):
             if slot_name == "self":
                 continue
             val = slot.value
-            # Never expose ClassDefinition / EnumDefinition / built-in callables
-            if isinstance(val, (ClassDefinition, EnumDefinition, EventDefinition)):
+            # Never expose nested classes or built-in callables
+            if isinstance(val, ClassDefinition):
                 continue
             if callable(val) and not isinstance(val, FunctionDefinition):
                 continue
+            # Enums and events declared in the class body are members of the instance (reachable
+            # as `$obj.State` / `$obj.opened` / `$self.State`) and, when not #reserved, follow
+            # the same public / reserved rules as every other member below.
+            if isinstance(val, (EnumDefinition, EventDefinition)):
+                instance["__scoped__"][slot_name] = val
             if slot.is_reserved:
                 instance["__reserved__"].add(slot_name)
                 instance["__reserved_fields__"][slot_name] = val
@@ -1798,7 +2139,10 @@ class ClassDefinition:
                     break
 
         if init_func is not None:
-            init_func.call(args, class_memory, current_dir, source_path=source_path, bound_self=instance, kwargs=kwargs)
+            init_scope = class_memory
+            if init_func.home_memory is not None:
+                init_scope = _bind_self_scope(instance, init_func.home_memory)
+            init_func.call(args, init_scope, current_dir, source_path=source_path, bound_self=instance, kwargs=kwargs)
 
         return instance
 
@@ -2081,7 +2425,7 @@ class Pointer:
             return "address"
         slot = self._resolve_slot()
         val = slot.value if slot is not None else self._raw()
-        if isinstance(val, FunctionDefinition):
+        if isinstance(val, (FunctionDefinition, BoundMethod)):
             return "function"
         if isinstance(val, ClassDefinition):
             return "class"
@@ -2138,20 +2482,21 @@ class Pointer:
     def value(self, new_value: Value) -> None:
         self.set(new_value)
 
-    def call(self, *args: Value) -> Value:
+    def call(self, *args: Value, **kwargs: Value) -> Value:
         """Invoke the referenced function/class (or plain callable), forwarding any
-        arguments it declares. Always used with explicit parentheses — `ptr.call()`,
+        arguments it declares — positional, and `$name=value` keyword arguments for its
+        `?` parameters. Always used with explicit parentheses — `ptr.call()`,
         `ptr.call(1, 2)` — same as calling the function/class directly by name would;
         bare `ptr.call` (no parentheses) just returns the callable without invoking it."""
         if self._raw_address is not None:
             raise PointerError(f"Raw address pointer (0x{self._raw_address:x}) is not callable")
         target_value = self._raw()
         if isinstance(target_value, FunctionDefinition):
-            return target_value.call(list(args), self._memory_manager, self._current_dir, source_path=target_value.source_path)
+            return target_value.call(list(args), self._memory_manager, self._current_dir, source_path=target_value.source_path, kwargs=kwargs or None)
         if isinstance(target_value, ClassDefinition):
-            return target_value.instantiate(list(args), self._memory_manager, self._current_dir, source_path=target_value.source_path)
+            return target_value.instantiate(list(args), self._memory_manager, self._current_dir, source_path=target_value.source_path, kwargs=kwargs or None)
         if callable(target_value):
-            return target_value(*args)
+            return target_value(*args, **kwargs)
         raise PointerError(f"'{self.name}' is not callable through this pointer")
 
     @property
@@ -2264,14 +2609,7 @@ def collect_block(lines: list[str], start_index: int) -> tuple[list[str], int]:
             continue
         # Strip a leading #reserved tag only for the purpose of recognizing block-opening
         # keywords (e.g. `#reserved func foo()` still opens a block like `func foo()` would).
-        depth_probe = stripped
-        while depth_probe.startswith(("#reserved", "#public", "#onready")):
-            if depth_probe.startswith("#reserved"):
-                depth_probe = depth_probe[len("#reserved"):].strip()
-            elif depth_probe.startswith("#public"):
-                depth_probe = depth_probe[len("#public"):].strip()
-            else:
-                depth_probe = depth_probe[len("#onready"):].strip()
+        depth_probe = split_modifiers(stripped)[1]
         if depth_probe.startswith(("if ", "while ", "for ", "func ", "class ", "try ", "match ")) or depth_probe == "try":
             depth += 1
         elif stripped == "end":
@@ -2294,14 +2632,7 @@ def collect_if_group(lines: list[str], start_index: int) -> tuple[list[tuple[str
         if is_comment(stripped):
             i += 1
             continue
-        depth_probe = stripped
-        while depth_probe.startswith(("#reserved", "#public", "#onready")):
-            if depth_probe.startswith("#reserved"):
-                depth_probe = depth_probe[len("#reserved"):].strip()
-            elif depth_probe.startswith("#public"):
-                depth_probe = depth_probe[len("#public"):].strip()
-            else:
-                depth_probe = depth_probe[len("#onready"):].strip()
+        depth_probe = split_modifiers(stripped)[1]
         if depth_probe.startswith(("if ", "while ", "for ", "func ", "class ", "try ", "match ")) or depth_probe == "try":
             depth += 1
         elif stripped == "end":
@@ -2355,14 +2686,7 @@ def collect_try_block(lines: list[str], start_index: int) -> tuple[list[str], st
         if is_comment(stripped):
             i += 1
             continue
-        depth_probe = stripped
-        while depth_probe.startswith(("#reserved", "#public", "#onready")):
-            if depth_probe.startswith("#reserved"):
-                depth_probe = depth_probe[len("#reserved"):].strip()
-            elif depth_probe.startswith("#public"):
-                depth_probe = depth_probe[len("#public"):].strip()
-            else:
-                depth_probe = depth_probe[len("#onready"):].strip()
+        depth_probe = split_modifiers(stripped)[1]
         if depth_probe.startswith(("if ", "while ", "for ", "func ", "class ", "try ", "match ")) or depth_probe == "try":
             depth += 1
         elif depth == 0 and (stripped.split(None, 1)[0] in ("catch", "except") if stripped else False):
@@ -2395,7 +2719,7 @@ def _split_match_case_labels(label_text: str) -> list[str]:
         char = label_text[i]
         if in_string is not None:
             current.append(char)
-            if char == in_string and (i == 0 or label_text[i - 1] != "\\"):
+            if char == in_string and not is_escaped_at(label_text, i):
                 in_string = None
             i += 1
             continue
@@ -2452,14 +2776,7 @@ def collect_match_block(lines: list[str], start_index: int) -> tuple[str, list[t
         if is_comment(stripped):
             i += 1
             continue
-        depth_probe = stripped
-        while depth_probe.startswith(("#reserved", "#public", "#onready")):
-            if depth_probe.startswith("#reserved"):
-                depth_probe = depth_probe[len("#reserved"):].strip()
-            elif depth_probe.startswith("#public"):
-                depth_probe = depth_probe[len("#public"):].strip()
-            else:
-                depth_probe = depth_probe[len("#onready"):].strip()
+        depth_probe = split_modifiers(stripped)[1]
         if depth_probe.startswith(("if ", "while ", "for ", "func ", "class ", "try ", "match ")) or depth_probe == "try":
             depth += 1
         elif stripped == "end":
@@ -2529,11 +2846,19 @@ def evaluate_ast(node: ast.AST, memory_manager: MemoryManager, current_dir: Path
             return left ** right
         raise SyntaxError(f"Operator not supported: {ast.dump(node.op)}")
     if isinstance(node, ast.BoolOp):
-        values = [evaluate_ast(value, memory_manager, current_dir) for value in node.values]
+        # Short-circuit: operands are evaluated left to right and evaluation stops as soon as
+        # the result is known, so `$len($a) > 0 and $a[0] == 1` is safe on an empty array. The
+        # result stays a plain bool (not the last operand's value, unlike Python itself).
         if isinstance(node.op, ast.And):
-            return all(values)
+            for value in node.values:
+                if not evaluate_ast(value, memory_manager, current_dir):
+                    return False
+            return True
         if isinstance(node.op, ast.Or):
-            return any(values)
+            for value in node.values:
+                if evaluate_ast(value, memory_manager, current_dir):
+                    return True
+            return False
         raise SyntaxError(f"Boolean operator not supported: {ast.dump(node.op)}")
     if isinstance(node, ast.UnaryOp):
         operand = evaluate_ast(node.operand, memory_manager, current_dir)
@@ -2651,6 +2976,8 @@ def evaluate_ast(node: ast.AST, memory_manager: MemoryManager, current_dir: Path
         if isinstance(func, ClassDefinition):
             return func.instantiate(args, memory_manager, current_dir, source_path=func.source_path, kwargs=kwargs)
         if callable(func):
+            if _THREADED and getattr(func, "gbn_blocking", False):
+                return _blocking_call(func, *args, **kwargs)
             return func(*args, **kwargs)
         raise TypeError(f"Object {func!r} is not callable")
     if isinstance(node, ast.List):
@@ -2669,6 +2996,8 @@ def evaluate_ast(node: ast.AST, memory_manager: MemoryManager, current_dir: Path
     if isinstance(node, ast.Attribute):
         value = evaluate_ast(node.value, memory_manager, current_dir)
         attr = node.attr
+        if isinstance(value, ClassDefinition):
+            return value.static_member(attr, memory_manager)
         if isinstance(value, EnumDefinition):
             if attr == "null":
                 return value.null_value
@@ -2714,6 +3043,10 @@ def evaluate_ast(node: ast.AST, memory_manager: MemoryManager, current_dir: Path
                 return lambda: value.copy()
             if attr == "remove":
                 return lambda key: value.pop(key, None)
+            if attr == "clear":
+                # Empties the dict IN PLACE (same object), like array.clear(): every other
+                # variable holding a reference to it sees the change.
+                return lambda: value.clear()
             # Resolve container name so we can validate element_type on mutation methods
             _dict_var_name: str | None = node.value.id if isinstance(node.value, ast.Name) else None
             if attr in ("set", "update"):
@@ -2763,7 +3096,7 @@ def evaluate_ast(node: ast.AST, memory_manager: MemoryManager, current_dir: Path
                         _cd = value.get("__dir__", current_dir)
                         # `self` is bound via a dedicated child scope (not as a positional arg),
                         # so declared parameters map 1:1 to the values the caller passes.
-                        return lambda *args, f=_func, s=_inst, m=_mm, d=_cd: f.call(list(args), _bind_self_scope(s, m), d, source_path=f.source_path, bound_self=s)
+                        return BoundMethod(_func, _inst, _mm, _cd)
                     return field_val
             if "__class__" in value and (attr in value.get("__reserved__", set()) or attr in value.get("__class_reserved__", set())):
                 # Reserved member (explicit or class-inherited), access already validated
@@ -2775,7 +3108,7 @@ def evaluate_ast(node: ast.AST, memory_manager: MemoryManager, current_dir: Path
                     _inst = value
                     _mm = value.get("__memory__", memory_manager)
                     _cd = value.get("__dir__", current_dir)
-                    return lambda *args, f=_func, s=_inst, m=_mm, d=_cd: f.call(list(args), _bind_self_scope(s, m), d, source_path=f.source_path, bound_self=s)
+                    return BoundMethod(_func, _inst, _mm, _cd)
                 return reserved_val
             if attr in value:
                 attr_val = value[attr]
@@ -2784,7 +3117,7 @@ def evaluate_ast(node: ast.AST, memory_manager: MemoryManager, current_dir: Path
                     _inst = value
                     _mm = value.get("__memory__", memory_manager)
                     _cd = value.get("__dir__", current_dir)
-                    return lambda *args, f=_func, s=_inst, m=_mm, d=_cd: f.call(list(args), _bind_self_scope(s, m), d, source_path=f.source_path, bound_self=s)
+                    return BoundMethod(_func, _inst, _mm, _cd)
                 return attr_val
             raise AttributeError(f"Object has no member '{attr}'")
         return getattr(value, node.attr)
@@ -2935,20 +3268,12 @@ def assign_variable(source: str, memory_manager: MemoryManager, current_dir: Pat
     # #public: pure readability counterpart to #reserved — a member is public by
     # default already, so this sets nothing; it's only recognized here so it's
     # consumed as a modifier instead of being mistaken for part of the annotation.
-    while True:
-        if source.startswith("#onready"):
-            is_ready = True
-            source = source[len("#onready"):].strip()
-        elif source.startswith("#reserved"):
-            is_reserved = True
-            source = source[len("#reserved"):].strip()
-        elif source.startswith("#inmutable"):
-            is_inmutable = True
-            source = source[len("#inmutable"):].strip()
-        elif source.startswith("#public"):
-            source = source[len("#public"):].strip()
-        else:
-            break
+    # #mutable (the explicit default) and #async (variables are not meant to be asynchronous:
+    # a value can change at any moment) are consumed and change nothing.
+    modifiers, source = split_modifiers(source)
+    is_ready = "#onready" in modifiers
+    is_reserved = "#reserved" in modifiers
+    is_inmutable = "#inmutable" in modifiers
 
     name, annotation, value_text = parse_variable_declaration(source)
     # Soporte shorthand nombre[tamaño] en la declaración (ej: var lista[2] = ...)
@@ -3016,16 +3341,10 @@ def assign_variable(source: str, memory_manager: MemoryManager, current_dir: Pat
 def assign_constant(source: str, memory_manager: MemoryManager, current_dir: Path) -> None:
     is_ready = False
     is_reserved = False
-    source = source.strip()
-    while True:
-        if source.startswith("#onready"):
-            is_ready = True
-            source = source[len("#onready"):].strip()
-        elif source.startswith("#reserved"):
-            is_reserved = True
-            source = source[len("#reserved"):].strip()
-        else:
-            break
+    # Any other tag (#public, #mutable, #inmutable — a const already is —, #async) changes nothing.
+    modifiers, source = split_modifiers(source)
+    is_ready = "#onready" in modifiers
+    is_reserved = "#reserved" in modifiers
 
     name, annotation, value_text = parse_constant_declaration(source)
 
@@ -3220,7 +3539,7 @@ def assign_value_to_variable(target: str, value: Value, memory_manager: MemoryMa
     memory_manager.assign(normalized_target, value)
 
 
-def define_function(header: str, body: list[str], memory_manager: MemoryManager, source_path: Path | None = None, is_reserved: bool = False, is_onready: bool = False) -> None:
+def define_function(header: str, body: list[str], memory_manager: MemoryManager, source_path: Path | None = None, is_reserved: bool = False, is_onready: bool = False, is_async: bool = False) -> None:
     name, params, return_type = parse_function_header(header)
 
     # Validate return type annotation. "NULL" is kept as a sentinel (no return value expected).
@@ -3254,7 +3573,7 @@ def define_function(header: str, body: list[str], memory_manager: MemoryManager,
         name=name, params=params, body=body, return_type=return_base,
         return_max_size=return_max_size, return_element_type=return_element_type,
         return_type_raw=return_type, source_path=source_path, defined_line=_CURRENT_LINE,
-        defining_memory=memory_manager, is_onready=is_onready,
+        defining_memory=memory_manager, is_onready=is_onready, is_async=is_async,
     )
     memory_manager.allocate(name, "any", func_def, defined_line=_CURRENT_LINE, is_reserved=is_reserved)
 
@@ -3287,7 +3606,7 @@ def parse_enum_header(line: str) -> tuple[str, str]:
     return name, enum_type
 
 
-def define_enum_line(line: str, memory_manager: MemoryManager, source_path: Path | None = None) -> None:
+def define_enum_line(line: str, memory_manager: MemoryManager, source_path: Path | None = None, is_reserved: bool = False) -> None:
     # Parse: enum Name[: type] = {VALUE1, VALUE2, ...}
     # Type annotation is optional; enums are always stored as int internally.
     header = line.strip()[len("enum"):].strip()
@@ -3320,13 +3639,13 @@ def define_enum_line(line: str, memory_manager: MemoryManager, source_path: Path
             enum_values[value] = len(enum_values)
 
     enum_def = EnumDefinition(name=name, values=enum_values, source_path=source_path)
-    memory_manager.allocate(name, "any", enum_def)
+    memory_manager.allocate(name, "any", enum_def, is_reserved=is_reserved)
 
 
-def define_event_line(line: str, memory_manager: MemoryManager, source_path: Path | None = None) -> None:
+def define_event_line(line: str, memory_manager: MemoryManager, source_path: Path | None = None, is_reserved: bool = False) -> None:
     name, params = parse_event_header(line)
     event_def = EventDefinition(name=name, params=params, source_path=source_path)
-    memory_manager.allocate(name, "any", event_def, defined_line=_CURRENT_LINE)
+    memory_manager.allocate(name, "any", event_def, defined_line=_CURRENT_LINE, is_reserved=is_reserved)
 
 
 def execute_block(lines: list[str], memory_manager: MemoryManager, current_dir: Path, trace: bool = True, source_path: Path | None = None, line_offset: int = 0) -> None:
@@ -3523,6 +3842,18 @@ def prepare_source_lines(lines: list[str], memory_manager: MemoryManager, curren
 
 
 def process_onready_declaration(line: str, raw_line: str, memory_manager: MemoryManager, current_dir: Path) -> bool:
+    if not line.startswith("#"):
+        return False
+    # `#onready enum` / `#onready event`, with any other tags before or after #onready: the
+    # definition happens before the rest of the code runs, so it can be used above the line
+    # that declares it.
+    modifiers, rest = split_modifiers(line)
+    if "#onready" in modifiers and rest.startswith(("enum ", "event ")):
+        if rest.startswith("enum "):
+            define_enum_line(rest, memory_manager, is_reserved="#reserved" in modifiers)
+        else:
+            define_event_line(rest, memory_manager, is_reserved="#reserved" in modifiers)
+        return True
     if not line.startswith("#onready") or len(line.split()) <= 1:
         return False
 
@@ -3534,6 +3865,28 @@ def process_onready_declaration(line: str, raw_line: str, memory_manager: Memory
         assign_constant(strip_comments(raw_line), memory_manager, current_dir)
         return True
     return False
+
+
+# Every `#tag` that can precede a declaration. Which ones MEAN something depends on what they
+# precede (a `var` honours #reserved/#onready/#inmutable; a `func` honours #reserved/#onready/
+# #async; an `enum` or `event` honours #reserved/#onready); all the others are consumed and have
+# no effect there — never an error — so the same tag line can be moved between declarations.
+_MODIFIER_TAGS = ("#reserved", "#public", "#onready", "#inmutable", "#mutable", "#async")
+
+
+def split_modifiers(text: str) -> tuple[set[str], str]:
+    """Consumes any number of leading `#tags`, in any order. Returns (tags found, the rest)."""
+    found: set[str] = set()
+    rest = text.strip()
+    while rest.startswith("#"):
+        for tag in _MODIFIER_TAGS:
+            if rest.startswith(tag) and (len(rest) == len(tag) or not (rest[len(tag)].isalnum() or rest[len(tag)] == "_")):
+                found.add(tag)
+                rest = rest[len(tag):].strip()
+                break
+        else:
+            break
+    return found, rest
 
 
 def should_skip_line(line: str) -> bool:
@@ -3570,18 +3923,7 @@ def execute_declaration_statement(line: str, memory_manager: MemoryManager, curr
     # find the real keyword. assign_variable()/assign_constant() re-parse these
     # modifiers themselves from the original `line` below — this loop only exists so
     # the "var "/"const " check isn't fooled by a leading tag it doesn't recognize.
-    probe = line.strip()
-    while True:
-        if probe.startswith("#reserved"):
-            probe = probe[len("#reserved"):].strip()
-        elif probe.startswith("#public"):
-            probe = probe[len("#public"):].strip()
-        elif probe.startswith("#onready"):
-            probe = probe[len("#onready"):].strip()
-        elif probe.startswith("#inmutable"):
-            probe = probe[len("#inmutable"):].strip()
-        else:
-            break
+    probe = split_modifiers(line)[1]
     if probe.startswith("var "):
         assign_variable(line, memory_manager, current_dir)
         return True
@@ -3623,42 +3965,32 @@ def execute_definition_statement(
     memory_manager: MemoryManager,
     source_path: Path | None = None,
 ) -> int | None:
-    is_reserved = False
-    is_onready = False
-    probe = line.strip()
-    while True:
-        if probe.startswith("#reserved"):
-            is_reserved = True
-            probe = probe[len("#reserved"):].strip()
-        elif probe.startswith("#public"):
-            # Pure readability counterpart to #reserved: a func/class is public by
-            # default already, so this sets nothing — just consumed as a modifier.
-            probe = probe[len("#public"):].strip()
-        elif probe.startswith("#onready"):
-            # On a `func`, this means "memoize .call() results" (see FunctionDefinition
-            # .is_onready / --nch), NOT the eager-hoisting meaning #onready has for
-            # `var`/`const` (those are handled separately, before normal execution even
-            # starts — see process_onready_declaration). #onready on a `class` isn't a
-            # recognized modifier; it's simply ignored here (probe just moves past it),
-            # same as it silently was before this feature existed.
-            is_onready = True
-            probe = probe[len("#onready"):].strip()
-        else:
-            break
+    # Tags, in any order. What each one means depends on the definition it precedes:
+    #   func   #reserved (private to the script) · #onready (memoize results) · #async
+    #   class  #reserved
+    #   enum / event  #reserved (private to the script, or to the class when declared inside
+    #          one) · #onready (declared before the rest of the code runs — hoisted by
+    #          process_onready_declaration, never reaching this point)
+    # #public (the default), #mutable and #inmutable ("can't change" has no meaning for an enum
+    # or an event) are consumed and do nothing; so is #async on a class, enum or event.
+    modifiers, probe = split_modifiers(line)
+    is_reserved = "#reserved" in modifiers
+    is_onready = "#onready" in modifiers
+    is_async = "#async" in modifiers
 
     if probe.startswith("func "):
         block, next_index = collect_block(lines, index)
-        define_function(probe, block, memory_manager, source_path=source_path, is_reserved=is_reserved, is_onready=is_onready)
+        define_function(probe, block, memory_manager, source_path=source_path, is_reserved=is_reserved, is_onready=is_onready, is_async=is_async)
         return next_index
     if probe.startswith("class "):
         block, next_index = collect_block(lines, index)
         define_class(probe, block, memory_manager, source_path=source_path, is_reserved=is_reserved)
         return next_index
     if probe.startswith("enum "):
-        define_enum_line(probe, memory_manager, source_path=source_path)
+        define_enum_line(probe, memory_manager, source_path=source_path, is_reserved=is_reserved)
         return index + 1
     if probe.startswith("event "):
-        define_event_line(probe, memory_manager, source_path=source_path)
+        define_event_line(probe, memory_manager, source_path=source_path, is_reserved=is_reserved)
         return index + 1
     return None
 
@@ -3895,9 +4227,14 @@ def execute_runtime_statement(line: str, memory_manager: MemoryManager, current_
         run_program(memory_manager, current_dir)
         return True
     if line.startswith("await "):
+        # Waits for the condition, polling every 10 ms. Whoever runs the `await` is the one that
+        # waits: inside an `#async` function (or block) that is just that thread — the rest of the
+        # program keeps going —, anywhere else it is the main flow, which stops here. Either way the
+        # interpreter is handed to the other threads while waiting, so a main flow that awaits
+        # something an async function is about to set cannot deadlock.
         condition = line[len("await"):].strip()
         while not evaluate_condition(condition, memory_manager, current_dir):
-            time.sleep(0.01)
+            _blocking_call(time.sleep, 0.01)
         return True
     return False
 
@@ -4013,6 +4350,12 @@ def execute_source_line(
     if next_index is not None:
         return next_index
 
+    next_index = execute_async_statement(
+        line, lines, index, memory_manager, current_dir, source_path=source_path, line_offset=line_offset,
+    )
+    if next_index is not None:
+        return next_index
+
     next_index = execute_control_block_statement(
         line, lines, index, memory_manager, current_dir, trace=trace, source_path=source_path,
         line_offset=line_offset,
@@ -4028,6 +4371,54 @@ def execute_source_line(
     raise SyntaxError(f"Unsupported syntax or invalid statement: '{line}'")
 
 
+def execute_async_statement(
+    line: str,
+    lines: list[str],
+    index: int,
+    memory_manager: MemoryManager,
+    current_dir: Path,
+    source_path: Path | None = None,
+    line_offset: int = 0,
+) -> int | None:
+    """`#async <statement>` / `#async <block>`: runs what follows in a thread of its own and goes
+    on with the next line at once. (`#async func` and `#async` on a variable, constant, enum,
+    event or class never get here: those are definitions, handled — and for everything but a
+    function, ignored — by execute_definition_statement / assign_variable.)
+
+        #async $download($url)              -- one statement: a call, an assignment, ...
+        #async $input("Name: ")
+        #async while $running               -- a whole block: while, for, if, match, try
+            ...
+        end
+    """
+    if not line.startswith("#"):
+        return None
+    modifiers, rest = split_modifiers(line)
+    if "#async" not in modifiers:
+        return None
+    if not rest:
+        raise SyntaxError("#async must be followed by what to run: a function, a call or a block")
+    if rest.startswith(("if ", "while ", "for ", "match ", "try ")) or rest == "try":
+        block, next_index = collect_block(lines, index)
+        chunk = [rest, *block, "end"]
+        first_line = line_offset + index + 1
+
+        def run_block() -> None:
+            execute_control_block_statement(
+                chunk[0], chunk, 0, memory_manager, current_dir, trace=False, source_path=source_path,
+                line_offset=first_line - 1,
+            )
+
+        spawn_async(run_block, rest.split()[0])
+        return next_index
+
+    def run_statement() -> None:
+        execute_source_line(rest, [rest], 0, memory_manager, current_dir, trace=False, source_path=source_path, line_offset=line_offset + index)
+
+    spawn_async(run_statement, "statement")
+    return index + 1
+
+
 def process_source_lines(lines: list[str], memory_manager: MemoryManager, current_dir: Path, trace: bool = True, source_path: Path | None = None, line_offset: int = 0) -> None:
     processed_lines = prepare_source_lines(lines, memory_manager, current_dir)
 
@@ -4041,6 +4432,10 @@ def process_source_lines(lines: list[str], memory_manager: MemoryManager, curren
         # every single statement execution (the hottest loop in the whole
         # interpreter), used to be one of the biggest costs in tight loops.
         line = raw_line.strip()
+        if _THREADED:
+            # Between two statements: once a thread has had its time slice, let the next
+            # waiting thread run (one boolean check when no async code was ever started).
+            _thread_boundary()
         global _CURRENT_LINE
         _CURRENT_LINE = line_offset + index + 1
         try:
@@ -4091,6 +4486,15 @@ def resolve_path(path_text: str, current_dir: Path) -> Path:
             mei_candidate = meipass / (stem_only + ext)
             if mei_candidate.exists():
                 return mei_candidate
+
+    # stdutils.gbn belongs to the interpreter itself (Core/), not to libs/ nor to any project. The
+    # frozen build finds it above, in _MEIPASS; running from source it has to come from Core/ — or a
+    # library that imports it (math.gbn: `@from stdutils @use $$vec2, ...`) would look for
+    # libs/stdutils.gbn and fail.
+    if "/" not in path_text and Path(path_text).name.lstrip(".").split(".")[0].lower() == "stdutils":
+        stdutils_file = get_resource_path("stdutils.gbn")
+        if stdutils_file.exists():
+            return stdutils_file
 
     # Auto-search in libs/ if path is just a bare filename (no "/" separators).
     if "/" not in path_text:
@@ -4277,15 +4681,35 @@ def execute_use(file_path: Path, memory_manager: MemoryManager, importer_lines: 
                 memory_manager.allocate(name, infer_type(val), val)
         return
 
-    # For languages we don't execute (C/C++/ASM/Bash), expose source as a dict under the filename
+    # C / C++ / shell: the functions of the file are callable (compiled on the first call, see
+    # Core/foreign.py). Like a .py import, the names the importer actually uses are bound directly
+    # (`$add(2, 3)`); as before, the file's text and origin also go into a dict named after the
+    # file (`$math["__source__"]`) — which now holds the callables as well (`$math.add(2, 3)`).
+    # ASM and headers have nothing to call: only the dict with the text.
     if ext in (".h", ".c", ".cpp", ".asm", ".sh", ".bash"):
-        source = file_path.read_text(encoding="utf-8")
-        namespace = {"__source__": source, "__path__": str(file_path), "__lang__": ext.lstrip(".")}
+        foreign = load_foreign_module(file_path) if ext in NATIVE_EXTENSIONS else None
+        if foreign is not None:
+            namespace = foreign.namespace()
+        else:
+            source = file_path.read_text(encoding="utf-8")
+            namespace = {"__source__": source, "__path__": str(file_path), "__lang__": ext.lstrip(".")}
         name = file_path.stem
         try:
             memory_manager.assign(name, namespace)
         except NameError:
             memory_manager.allocate(name, "dict", namespace)
+        if foreign is not None:
+            candidate_names = set(foreign.public_names()) - {name}
+            if importer_lines is not None:
+                used_names = _scan_text_for_names("".join(importer_lines), candidate_names)
+            else:
+                used_names = candidate_names
+            for exposed in used_names:
+                value = foreign.get(exposed)
+                try:
+                    memory_manager.assign(exposed, value)
+                except NameError:
+                    memory_manager.allocate(exposed, infer_type(value), value)
         return
 
 
@@ -4438,8 +4862,11 @@ def execute_from(file_path: Path, alias: str | None, memory_manager: MemoryManag
         return
 
     if ext in (".c", ".cpp", ".asm", ".sh", ".bash"):
-        source = file_path.read_text(encoding="utf-8")
-        namespace = {"__source__": source, "__path__": str(file_path), "__lang__": ext.lstrip(".")}
+        if ext in NATIVE_EXTENSIONS:
+            namespace = load_foreign_module(file_path).namespace()
+        else:
+            source = file_path.read_text(encoding="utf-8")
+            namespace = {"__source__": source, "__path__": str(file_path), "__lang__": ext.lstrip(".")}
         memory_manager.allocate(alias, "any", namespace)
         return
 
@@ -4490,6 +4917,16 @@ def execute_from_selective(
                 resolved[name] = getattr(module, name)
             except AttributeError:
                 raise NameError(f"'{name}' not found in module '{file_path.name}'")
+    elif ext in NATIVE_EXTENSIONS:
+        foreign = load_foreign_module(file_path)
+        resolved = {}
+        for name in symbol_names:
+            try:
+                resolved[name] = foreign.get(name)
+            except KeyError:
+                reason = foreign.skipped.get(name)
+                hint = f" (it exists but cannot be called: {reason})" if reason else ""
+                raise NameError(f"'{name}' not found in module '{file_path.name}'{hint}")
     else:
         raise TypeError(
             f"Selective '@use $$name' import isn't supported for '{ext}' files (they have "

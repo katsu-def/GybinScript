@@ -1,0 +1,7 @@
+-- Fixture for Test_Modifiers.gbn: what a file keeps to itself with #reserved, next to what it shares.
+#reserved enum Hidden = {A, B}
+#reserved event hidden_event(n: int)
+enum Shared = {X, Y}
+event shared_event(n: int)
+#reserved const SECRET: int = 7
+const OPEN_VALUE: int = 8
