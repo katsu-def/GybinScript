@@ -165,10 +165,7 @@ var pequeno: int[8] = 500  -- error: no cabe en un int con signo de 8 bits (rang
 
 ```gbn
 var flotante: float = 3.14
-var entero: int[32] = $flotante   -- Error: la coerción requiere anchos iguales (64 vs 32)
-
-var flotante32: float[32] = 3.14
-var entero32: int[32] = $flotante32  -- OK: ambos son de 32 bits
+var entero: int[32] = $flotante   -- Error: la coerción requiere anchos iguales
 ```
 
 Esto aplica igual a constantes y a parámetros/tipos de retorno de funciones:

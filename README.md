@@ -167,10 +167,7 @@ var small: int[8] = 500  -- error: does not fit in a signed 8-bit int (range -12
 
 ```gbn
 var float_value: float = 3.14
-var integer_value: int[32] = $float_value   -- Error: coercion requires equal widths (64 vs 32)
-
-var float32_value: float[32] = 3.14
-var integer32_value: int[32] = $float_value32  -- OK: both are 32-bit
+var integer_value: int[32] = $float_value   -- Error: coercion requires equal widths
 ```
 
 This also applies to constants and function parameters/return types:
